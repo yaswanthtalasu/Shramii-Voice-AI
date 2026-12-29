@@ -1,191 +1,108 @@
-# Shramii Voice AI Appointment Management System
+# Shramii Voice AI — Appointment Management System
 
-Phase 1 implements the **Project Foundation and Database Layer** for an AI-powered field-service appointment confirmation and rescheduling system for a home appliance repair company.
-
-> **Scope (Phase 1):** Text-based simulation foundation, PostgreSQL transactional schema & Alembic migrations, MongoDB conversational & audit repositories, reproducible `Asia/Kolkata` mock data seeding, and unit/integration tests. LLM agents, LangGraph orchestration, FAISS RAG, LangSmith, and Streamlit UI will be added in Phase 2+.
+An AI-powered field-service appointment management system for a home appliance repair company. Built with **LangGraph**, **LangChain**, **Gemini**, **FAISS**, **PostgreSQL**, **MongoDB**, **LangSmith**, and **Streamlit** (text-based simulation).
 
 ---
 
-## Project Objective
+## 1. Project Objective
 
-Manage daily field-service operations for a home appliance repair company:
+Automate daily appointment confirmation, detail collection, rescheduling, and waiting-list backfill for:
 - **10 customer visits** booked for tomorrow (`Asia/Kolkata`)
 - **3 technicians** with distinct appliance specializations
-- **4 waiting-list customers** eligible for open/cancelled slots
-- **English (`en`) & Hindi (`hi`)** customer support
+- **4 waiting-list customers** eligible for freed slots
+- **English (`en`) & Hindi (`hi`)** customer conversations
 
-Planned multi-agent architecture (Phase 2+):
-1. **Calling Agent** — Conducts simulated text conversations in English/Hindi.
-2. **Detail Agent** — Extracts structured appliance, problem, landmark, urgency, and slot details (plus RAG for FAQs).
-3. **Decision Agent** — Applies scheduling business rules, executes transactional PostgreSQL updates, and logs audit decisions.
+### Multi-Agent Architecture
+1. **Calling Agent** — Sends simulated outgoing confirmation prompts (`1` Confirm, `2` Cancel, `3` Reschedule), enforces bounded retries, preserves visits on no-answer, and persists `do_not_call` opt-outs without cancelling existing appointments.
+2. **Detail Agent + FAISS RAG** — Extracts structured appliance issues, landmarks, and exact time slots (`09:00-11:00`, `11:00-13:00`, `14:00-16:00`, `16:00-18:00`) in English/Hindi, handles contradictions and vague times via bounded clarification, escalates safety hazards immediately, and answers grounded FAQs with `[source_id]` citations without inventing prices.
+3. **Decision Agent** — Executes deterministic, ACID-compliant PostgreSQL scheduling updates (`confirm`, `cancel` + priority/FIFO waiting-list backfill, atomic `reschedule`) and logs one-line audit reasons to MongoDB.
 
 ---
 
-## Why Both PostgreSQL and MongoDB Are Required
+## 2. Why Both PostgreSQL and MongoDB Are Used
 
-| Concern | PostgreSQL (Source of Truth) | MongoDB (Conversational & Audit Store) |
+| Database | Role | Key Responsibilities |
 | :--- | :--- | :--- |
-| **Role** | Transactional state & slot allocation | Flexible transcripts, NLP extractions, AI reasoning |
-| **Guarantees** | ACID transactions, foreign keys, `CHECK` constraints, `UNIQUE(technician_id, scheduled_date, time_slot)` | Schema flexibility for evolving message turns, multilingual text, nested `missing_fields` |
-| **Collections / Tables** | `customers`, `technicians`, `visits`, `waiting_list`, `call_responses`, `final_schedule` | `call_transcripts`, `extracted_details`, `agent_decision_logs` |
-| **Cross-DB Link** | Primary UUIDs (`visit_id`, `customer_id`) | Indexed string UUIDs (`visit_id`, `customer_id`) |
+| **PostgreSQL** | Authoritative Source of Truth | ACID transactions, foreign keys, `UNIQUE(technician_id, scheduled_date, time_slot)` anti-double-booking, `DEFERRABLE UNIQUE(visit_id)` atomic rescheduling, `customers`, `technicians`, `visits`, `waiting_list`, `call_responses`, `final_schedule`. |
+| **MongoDB** | Conversational & Audit Store | Flexible multilingual `call_transcripts`, structured `extracted_details`, and `agent_decision_logs` linked to PostgreSQL via UUIDs. |
 
 ---
 
-## Project Structure
+## 3. Project Structure
 
 ```text
 shramii-voice-ai-agent/
 ├── app/
-│   ├── agents/                 # Phase 2+: Calling, Detail, Decision agents
-│   ├── workflows/              # Phase 2+: LangGraph state machine
-│   ├── rag/                    # Phase 2+: FAISS knowledge base retriever
-│   ├── database/
-│   │   ├── postgres.py         # SQLAlchemy engine, session & health check
-│   │   ├── mongodb.py          # PyMongo client, indexes & health check
-│   │   ├── models/tables.py    # PostgreSQL ORM tables & constraints
-│   │   └── repositories/
-│   │       ├── postgres_repo.py
-│   │       └── mongo_repo.py
-│   ├── schemas/                # Pydantic validation schemas
-│   ├── services/
-│   │   └── mock_data.py        # Idempotent Asia/Kolkata mock dataset
-│   ├── config.py               # .env loading & startup validation
-│   └── constants.py            # Enums, time slots, business rules
+│   ├── agents/          # Calling, Detail, Decision agents & Gemini adapter
+│   ├── workflows/       # LangGraph state machine (interactive & batch modes)
+│   ├── rag/             # FAISS grounded appliance FAQ retriever
+│   ├── database/        # PostgreSQL (SQLAlchemy/Alembic) & MongoDB (PyMongo)
+│   ├── schemas/         # Pydantic validation & structured output models
+│   ├── services/        # Booking, Scheduling, Tracing, Redaction & Mock Data
+│   └── ui/              # Streamlit Interactive Simulator & Operations Dashboard
 ├── data/
-│   ├── mock/
-│   ├── knowledge_base/
-│   └── training/
-├── docs/
-│   └── architecture.md         # DB relationships, SQL queries & agent plan
-├── migrations/                 # Alembic migration scripts
-├── scripts/
-│   ├── check_connections.py    # Verify PostgreSQL & MongoDB connectivity
-│   └── seed_data.py            # Idempotent mock data seeder
-├── tests/
-│   ├── unit/                   # Pure unit tests (no DB required)
-│   └── integration/            # Real PostgreSQL & MongoDB tests
-├── .env.example
-├── .gitignore
-├── alembic.ini
-├── pytest.ini
-└── requirements.txt
+│   ├── knowledge_base/  # Grounded appliance FAQ & fixed inspection fee list
+│   └── training/        # 10 structured extraction JSONL examples (EN/HI)
+├── docs/                # Architecture, Integration Design, Demo Guide & Final Status
+├── migrations/          # Alembic database migrations
+├── scripts/             # Connection check, idempotent seeder & CLI simulator
+└── tests/               # Unit tests & real PostgreSQL/MongoDB integration tests
 ```
 
 ---
 
-## Database Design Summary
+## 4. Quick Setup & Launch (Windows PowerShell)
 
-- **`customers`**: Customer profile, `preferred_language` (`en` / `hi`), `do_not_call` opt-out flag.
-- **`technicians`**: Technician name, `specialization` (`TEXT[]`), `availability_status` (`available`, `busy`, `on_leave`).
-- **`visits`**: Booked visit linked to `customers`, `scheduled_date`, `status` (8 lifecycle states), `original_time_slot`.
-- **`waiting_list`**: Customers waiting for an open slot matching date, time slot, priority, and appliance.
-- **`call_responses`**: Attempt-numbered audit log (`UNIQUE(visit_id, attempt_number)`).
-- **`final_schedule`**: Authoritative technician-slot allocation table with:
-  - `UNIQUE(technician_id, scheduled_date, time_slot)` to prevent double-booking at the database level.
-  - `DEFERRABLE INITIALLY DEFERRED UNIQUE(visit_id)` so rescheduling can reserve a new slot *before* releasing the old one inside a single transaction.
-
----
-
-## Environment Setup (Windows PowerShell)
-
-1. **Create and activate Python 3.11 virtual environment:**
+1. **Create & activate Python 3.11 environment:**
    ```powershell
    py -3.11 -m venv .venv
    .\.venv\Scripts\Activate.ps1
    pip install -r requirements.txt
    ```
-
-2. **Configure environment variables:**
+2. **Configure environment:** Copy `.env.example` to `.env` and set `DATABASE_URL`, `MONGODB_URI`, `MONGODB_DATABASE`, `GEMINI_API_KEY`, and `LANGSMITH_API_KEY`.
+3. **Initialize database & launch dashboard:**
    ```powershell
-   Copy-Item .env.example .env
+   alembic upgrade head
+   python scripts/seed_data.py
+   streamlit run app/ui/streamlit_app.py
    ```
-   Edit `.env` and set `DATABASE_URL`, `MONGODB_URI`, and `MONGODB_DATABASE`:
-   ```env
-   DATABASE_URL=postgresql+psycopg://postgres:your_password@localhost:5432/shramii_voice_ai
-   MONGODB_URI=mongodb://localhost:27017
-   MONGODB_DATABASE=shramii_voice_ai
-   ```
-
-3. **Verify database connections:**
+4. **Run verification suite (`52` unit & integration tests):**
    ```powershell
-   python scripts/check_connections.py
+   pytest -v
    ```
 
 ---
 
-## Migration Commands
+## 5. Reference Database Queries
 
-Run Alembic migrations to create all PostgreSQL tables, constraints, and indexes:
-```powershell
-alembic upgrade head
+### Tomorrow's Schedule Grouped by Technician (PostgreSQL)
+
+```sql
+SELECT
+    t.name AS technician_name,
+    t.specialization,
+    fs.scheduled_date,
+    JSON_AGG(
+        JSON_BUILD_OBJECT(
+            'time_slot', fs.time_slot,
+            'visit_id', v.visit_id,
+            'appliance_type', v.appliance_type,
+            'visit_status', v.status,
+            'customer_name', c.name,
+            'preferred_language', c.preferred_language
+        )
+        ORDER BY fs.time_slot
+    ) AS assigned_visits
+FROM final_schedule fs
+JOIN technicians t ON t.technician_id = fs.technician_id
+JOIN visits v ON v.visit_id = fs.visit_id
+JOIN customers c ON c.customer_id = v.customer_id
+WHERE fs.scheduled_date = ((NOW() AT TIME ZONE 'Asia/Kolkata')::date + INTERVAL '1 day')::date
+GROUP BY t.technician_id, t.name, t.specialization, fs.scheduled_date
+ORDER BY t.name;
 ```
 
-Rollback the latest migration if needed:
-```powershell
-alembic downgrade -1
-```
-
----
-
-## Mock Data Generation
-
-Run the idempotent seed script (safe to execute multiple times without creating duplicates):
-```powershell
-python scripts/seed_data.py
-```
-
-This seeds:
-- 3 technicians (`AC`/`Microwave`, `Refrigerator`/`Water Purifier`, `Washing Machine`/`Dishwasher`)
-- 10 booked visits for **tomorrow** (`Asia/Kolkata`) with conflict-free `final_schedule` allocations
-- 4 waiting-list customers
-- 10 initial `extracted_details` documents in MongoDB
-
----
-
-## Test Execution
-
-Run **unit tests** (no external DB required):
-```powershell
-pytest tests/unit -v
-```
-
-Run **integration tests** (requires real PostgreSQL via `DATABASE_URL` / `TEST_DATABASE_URL` and MongoDB via `MONGODB_URI`):
-```powershell
-pytest tests/integration -v
-```
-
-Run **all tests**:
-```powershell
-pytest -v
-```
-
----
-
-## Streamlit Simulator & Dashboard (Phase 5)
-
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run app\ui\streamlit_app.py
-```
-
-Includes:
-- **Interactive Chat (Default):** Multi-turn `st.chat_message` / `st.chat_input` session per visit, pausing cleanly between turns without treating idle reruns as no-answer, plus an explicit **Simulate No Answer** button and **Start New Chat for This Visit**.
-- **Customers & New Booking:** Manual customer registration (deduplicated by normalized phone, no silent overwrite), skill-based technician assignment, duplicate booking prevention, and explicit waiting-list fallback.
-- **Bookings & Schedule:** Real PostgreSQL active/cancelled views with **All / User-Created Only / Demo Benchmark (10 Mock)** scope separation and read-only duplicate/provenance audit.
-- **Batch / Scenario Test:** Multi-line batch runner for repeatable scenario verification.
-
----
-
-## LangSmith Tracing (REQUIRED for Submission)
-
-Actual LangSmith trace links are **REQUIRED** for final assignment submission. Set `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT=shramii-voice-ai-agent`, and `LANGSMITH_ENDPOINT` (e.g. `https://aws.api.smith.langchain.com` for AWS-hosted workspaces) in `.env`. When configured, `app/services/tracing.py` automatically enables LangGraph tracing.
-- **Verified AWS Ingest & Public Trace Links (`https://aws.api.smith.langchain.com`, `project=shramii-voice-ai-agent`):**
-  - Trace 1: <https://aws.smith.langchain.com/public/e9a312a6-180a-44b8-bb1b-f0584736d955/r/32721ac0-7bd0-44f1-938e-419e74bae5c8?start_time=2026-12-29T12%3A27%3A52.343398Z>
-  - Trace 2: <https://aws.smith.langchain.com/public/8e2e9059-759b-4172-b35f-caa86d9adcdf/r/f20f679b-5ed1-4fee-b88c-fafd49db4bab?start_time=2026-12-29T12%3A27%3A52.58009Z>
-
----
-
-## MongoDB Human Escalation Query
+### Human Escalation Audit Query (MongoDB)
 
 ```javascript
 db.agent_decision_logs
@@ -196,3 +113,18 @@ db.agent_decision_logs
   .sort({ timestamp: -1 });
 ```
 
+---
+
+## 6. LangSmith Verification Traces
+
+- **Successful Confirmation Trace:** <https://aws.smith.langchain.com/public/e9a312a6-180a-44b8-bb1b-f0584736d955/r/32721ac0-7bd0-44f1-938e-419e74bae5c8?start_time=2026-12-29T12%3A27%3A52.343398Z>
+- **Escalated / Human Handoff Trace:** <https://aws.smith.langchain.com/public/8e2e9059-759b-4172-b35f-caa86d9adcdf/r/f20f679b-5ed1-4fee-b88c-fafd49db4bab?start_time=2026-12-29T12%3A27%3A52.58009Z>
+
+---
+
+## 7. Documentation
+
+- [System Architecture & Business Rules](docs/architecture.md)
+- [Booking Platform Integration Design](docs/integration_design.md)
+- [3-Minute Demo Script & 20-Minute Review Guide](docs/demo_and_review_guide.md)
+- [Final Verification Status & 8-Scenario Results](docs/FINAL_STATUS.md)
