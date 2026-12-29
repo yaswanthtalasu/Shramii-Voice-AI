@@ -1,0 +1,58 @@
+[
+  {
+    "source_id": "FAQ-001",
+    "topic": "inspection_visit_fee",
+    "language": "en",
+    "question": "What is the standard technician visit or inspection fee?",
+    "answer": "The fixed home visit and inspection charge is INR 299 for AC, Refrigerator, Washing Machine, Microwave, Dishwasher, and Water Purifier. If you proceed with the repair on the same visit, INR 299 is adjusted against the final bill."
+  },
+  {
+    "source_id": "FAQ-002",
+    "topic": "inspection_visit_fee_hi",
+    "language": "hi",
+    "question": "Technician visit ya inspection charge kitna hai?",
+    "answer": "Standard home visit aur inspection fee INR 299 fixed hai. Agar aap usi visit mein repair karwate hain to yeh INR 299 final bill mein adjust ho jata hai."
+  },
+  {
+    "source_id": "FAQ-003",
+    "topic": "general_repair_cost_policy",
+    "language": "en",
+    "question": "How much will the total repair cost?",
+    "answer": "General repair cost cannot be determined without on-site technician diagnosis, because spare parts and labor depend on the actual fault. Only the fixed inspection fee of INR 299 is known upfront."
+  },
+  {
+    "source_id": "FAQ-004",
+    "topic": "fixed_service_charges",
+    "language": "en",
+    "question": "What are the known fixed service charges like AC gas check or filter replacement labor?",
+    "answer": "Known fixed labor charges: AC basic jet-pump servicing is INR 599, RO filter labor is INR 249 (excluding membrane/cartridge parts), and Microwave magnetron diagnosis is covered under the INR 299 inspection fee."
+  },
+  {
+    "source_id": "FAQ-005",
+    "topic": "service_hours_and_slots",
+    "language": "en",
+    "question": "What are the daily service time slots?",
+    "answer": "Shramii Appliance Care operates four fixed non-overlapping slots daily (IST): 09:00-11:00, 11:00-13:00, 14:00-16:00, and 16:00-18:00."
+  },
+  {
+    "source_id": "FAQ-006",
+    "topic": "reschedule_and_cancel_policy",
+    "language": "en",
+    "question": "Is there any cancellation or rescheduling fee?",
+    "answer": "Rescheduling or cancelling at least 2 hours before the scheduled slot is free of charge (INR 0)."
+  },
+  {
+    "source_id": "FAQ-007",
+    "topic": "parts_warranty",
+    "language": "en",
+    "question": "What warranty is provided on repairs and spare parts?",
+    "answer": "All replaced genuine spare parts carry a 90-day service warranty from the date of repair completion."
+  },
+  {
+    "source_id": "FAQ-008",
+    "topic": "safety_escalation_policy",
+    "language": "en",
+    "question": "What should I do if there is a burning smell, smoke, or sparks?",
+    "answer": "Switch off the main power supply immediately and do not attempt DIY repair. Our team escalates safety hazards immediately to a human supervisor."
+  }
+]

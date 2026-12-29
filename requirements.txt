@@ -1,0 +1,19 @@
+# Core Database & ORM
+SQLAlchemy==2.0.36
+psycopg[binary]==3.2.3
+alembic==1.14.0
+pymongo==4.10.1
+
+# Configuration & Validation
+pydantic==2.10.3
+python-dotenv==1.0.1
+
+# Phase 2+: Agent Orchestration, LLM Integration, RAG & UI
+langgraph==0.2.60
+langchain-core==0.3.28
+langchain-google-genai==2.0.7
+faiss-cpu==1.9.0.post1
+streamlit==1.41.1
+
+# Testing
+pytest==8.3.4
