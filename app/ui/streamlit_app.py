@@ -1,4 +1,4 @@
-"""Phase 5 Streamlit Interactive Chat Simulator, Customer/Booking Manager & Dashboard."""
+"""Shramii Voice AI — Appointment Management Simulator & Operations Dashboard."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ _LANDMARK_PATTERN = re.compile(
 
 
 class SafeSimulatorFallbackLLM(DetailExtractorLLM):
-    """Offline fallback extractor used only when live Gemini is disabled.
+    """Offline fallback extractor used only when live Gemini is unconfigured.
 
     Never fabricates landmarks or slots; extracts only explicit evidence.
     """
@@ -174,12 +174,6 @@ def _load_dashboard_data(
             .sort("timestamp", -1)
             .limit(20)
         )
-        recent_decisions = list(
-            db["agent_decision_logs"]
-            .find({}, {"_id": 0})
-            .sort("timestamp", -1)
-            .limit(20)
-        )
         return {
             "tomorrow": tomorrow,
             "customers": customers,
@@ -188,7 +182,6 @@ def _load_dashboard_data(
             "schedule": schedule,
             "waiting": waiting,
             "handoff_logs": handoff_logs,
-            "recent_decisions": recent_decisions,
             "audit": audit_summary,
         }
     finally:
@@ -199,7 +192,6 @@ def _load_dashboard_data(
 def _invoke_graph_turn(
     *,
     settings: Any,
-    use_live_gemini: bool,
     state: ConversationState,
 ) -> ConversationState:
     """Open short-lived DB connections for one graph invocation, commit, and close."""
@@ -208,7 +200,7 @@ def _invoke_graph_turn(
             api_key=settings.gemini_api_key,
             model_name=settings.gemini_model,
         )
-        if use_live_gemini
+        if settings.gemini_api_key
         else SafeSimulatorFallbackLLM()
     )
     engine = create_postgres_engine(settings.database_url)
@@ -265,10 +257,28 @@ def _new_interactive_state(visit: Visit) -> dict[str, Any]:
     }
 
 
+def _status_badge(status: str | None) -> str:
+    label = (status or "active").replace("_", " ").title()
+    return f"`{label}`"
+
+
 def main() -> None:
-    st.set_page_config(page_title="Shramii Voice AI — Appointment Manager", layout="wide")
-    st.title("Shramii Voice AI — Appointment Management Simulator")
-    st.caption("Text-based multi-agent workflow (LangGraph + PostgreSQL + MongoDB + FAISS RAG)")
+    st.set_page_config(
+        page_title="Shramii Appliance Care — Appointment Manager",
+        layout="wide",
+    )
+    st.markdown(
+        """
+        <style>
+        .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+        div[data-testid="stMetricValue"] { font-size: 1.35rem; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.title("Shramii Appliance Care — Appointment Operations")
+    st.caption("Conversational Appointment Confirmation, Rescheduling & Technician Dispatch")
 
     try:
         settings = load_settings()
@@ -276,49 +286,48 @@ def main() -> None:
         st.error(f"Configuration error: {exc}")
         return
 
-    ls_ok, ls_msg = configure_langsmith_tracing(settings)
+    # Configure tracing silently in backend without exposing provider keys or status controls
+    configure_langsmith_tracing(settings)
 
-    with st.sidebar:
-        st.header("System Health")
-        pg_ok, pg_msg = check_postgres_connection(settings.database_url)
-        mg_ok, mg_msg = check_mongo_connection(settings.mongodb_uri, settings.mongodb_database)
-        st.markdown(f"**PostgreSQL:** {'🟢 Online' if pg_ok else '🔴 Offline'}")
-        if not pg_ok:
-            st.caption(pg_msg)
-        st.markdown(f"**MongoDB:** {'🟢 Online' if mg_ok else '🔴 Offline'}")
-        if not mg_ok:
-            st.caption(mg_msg)
-        st.markdown(
-            f"**Gemini LLM:** {'🟢 Configured' if settings.gemini_api_key else '🟡 Fallback Mode'}"
-        )
-        st.markdown(f"**LangSmith:** {'🟢 Active' if ls_ok else '🟡 Unconfigured'}")
-        st.caption(ls_msg)
-
-        use_live_gemini = st.checkbox(
-            "Use Live Gemini API",
-            value=bool(settings.gemini_api_key),
-            disabled=not bool(settings.gemini_api_key),
-        )
-        sim_mode = st.radio(
-            "Simulator Mode",
-            ["Interactive Chat (Default)", "Batch / Scenario Test"],
-            index=0,
-        )
-        dataset_scope = st.radio(
-            "Booking View Scope",
-            ["All Bookings", "User-Created Only", "Demo Benchmark (10 Mock)"],
-            index=0,
-        )
+    pg_ok, pg_msg = check_postgres_connection(settings.database_url)
+    mg_ok, mg_msg = check_mongo_connection(settings.mongodb_uri, settings.mongodb_database)
 
     if not (pg_ok and mg_ok):
-        st.warning("Both PostgreSQL and MongoDB must be online to run live dashboard persistence.")
+        st.error("Database service unavailable. Please ensure PostgreSQL and MongoDB are running.")
+        if not pg_ok:
+            st.caption(pg_msg)
+        if not mg_ok:
+            st.caption(mg_msg)
         return
 
     data = _load_dashboard_data(
         settings.database_url, settings.mongodb_uri, settings.mongodb_database
     )
 
-    all_visits: list[Visit] = data["visits"]
+    # Prioritize user-created bookings before benchmark mock records
+    all_visits: list[Visit] = sorted(
+        data["visits"],
+        key=lambda v: (is_seeded_mock_visit(v.visit_id), v.scheduled_date, v.original_time_slot),
+    )
+
+    with st.sidebar:
+        st.subheader("Operations Overview")
+        dataset_scope = st.radio(
+            "Booking View",
+            ["All Bookings", "User-Created Only", "Demo Benchmark (10 Mock)"],
+            index=0,
+        )
+        st.divider()
+        active_count = sum(
+            1 for v in all_visits if v.status not in {VisitStatus.CANCELLED.value, VisitStatus.COMPLETED.value}
+        )
+        st.metric("Active Appointments", active_count)
+        st.metric("Available Technicians", len(data["technicians"]))
+        st.metric(
+            "Waiting List",
+            sum(1 for w in data["waiting"] if w.status == "waiting"),
+        )
+
     if dataset_scope == "User-Created Only":
         scoped_visits = [v for v in all_visits if not is_seeded_mock_visit(v.visit_id)]
     elif dataset_scope == "Demo Benchmark (10 Mock)":
@@ -338,170 +347,107 @@ def main() -> None:
     with tab_sim:
         if not scoped_visits:
             st.info(
-                "No visits in the selected scope. Add a customer/booking in 'Customers & New Booking' "
-                "or switch Booking View Scope."
+                "No bookings in the selected view. Add a customer & appointment in "
+                "**Customers & New Booking** or switch **Booking View** in the sidebar."
             )
         else:
             visit_labels = {
-                f"{v.customer.name} | {v.appliance_type} | {v.scheduled_date} {v.original_time_slot} | [{v.status}]": v
+                f"{v.customer.name} — {v.appliance_type} ({v.scheduled_date} · {v.original_time_slot}) [{v.status}]": v
                 for v in scoped_visits
             }
-            selected_label = st.selectbox("Select Booked Visit", list(visit_labels.keys()))
+            selected_label = st.selectbox("Select Appointment", list(visit_labels.keys()))
             selected_visit = visit_labels[selected_label]
             vid_key = str(selected_visit.visit_id)
 
-            if sim_mode == "Interactive Chat (Default)":
-                if "chat_sessions" not in st.session_state:
-                    st.session_state["chat_sessions"] = {}
+            if "chat_sessions" not in st.session_state:
+                st.session_state["chat_sessions"] = {}
 
-                existing_state = st.session_state["chat_sessions"].get(vid_key)
-                if (
-                    existing_state is None
-                    or existing_state.get("schema_version") != STATE_SCHEMA_VERSION
-                ):
-                    init_s = _new_interactive_state(selected_visit)
+            existing_state = st.session_state["chat_sessions"].get(vid_key)
+            if (
+                existing_state is None
+                or existing_state.get("schema_version") != STATE_SCHEMA_VERSION
+            ):
+                init_s = _new_interactive_state(selected_visit)
+                st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
+                    settings=settings,
+                    state=init_s,  # type: ignore[arg-type]
+                )
+
+            chat_state: dict[str, Any] = st.session_state["chat_sessions"][vid_key]
+
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns(4)
+                c1.markdown(f"**Customer**\n\n{selected_visit.customer.name}")
+                c2.markdown(f"**Appliance**\n\n{selected_visit.appliance_type}")
+                c3.markdown(
+                    f"**Scheduled Slot**\n\n{selected_visit.scheduled_date} · {selected_visit.original_time_slot}"
+                )
+                c4.markdown(
+                    f"**Booking Status**\n\n{_status_badge(selected_visit.status)}"
+                )
+
+            col_b1, col_b2, _ = st.columns([1.4, 1.4, 3])
+            if col_b1.button("Start New Chat", key=f"new_chat_{vid_key}"):
+                init_s = _new_interactive_state(selected_visit)
+                st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
+                    settings=settings,
+                    state=init_s,  # type: ignore[arg-type]
+                )
+                st.rerun()
+
+            if not chat_state.get("terminal_status"):
+                if col_b2.button("Simulate No Answer", key=f"no_ans_{vid_key}"):
+                    next_state = dict(chat_state)
+                    next_state["simulate_no_answer"] = True
                     st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
                         settings=settings,
-                        use_live_gemini=use_live_gemini,
-                        state=init_s,  # type: ignore[arg-type]
+                        state=next_state,  # type: ignore[arg-type]
                     )
+                    st.rerun()
 
-                col_info, col_actions = st.columns([3, 2])
-                with col_info:
-                    st.caption(
-                        f"DB Status: `{selected_visit.status}` | "
-                        f"Language: `{selected_visit.customer.preferred_language}` | "
-                        f"Do Not Call: `{selected_visit.customer.do_not_call}`"
-                    )
-                with col_actions:
-                    b1, b2 = st.columns(2)
-                    if b1.button("Start New Chat for This Visit", key=f"new_chat_{vid_key}"):
-                        init_s = _new_interactive_state(selected_visit)
-                        st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
-                            settings=settings,
-                            use_live_gemini=use_live_gemini,
-                            state=init_s,  # type: ignore[arg-type]
-                        )
-                        st.rerun()
+            for msg in chat_state.get("messages", []):
+                st.chat_message(msg["role"]).write(msg["content"])
 
-                chat_state: dict[str, Any] = st.session_state["chat_sessions"][vid_key]
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Stage", str(chat_state.get("current_stage", "init")))
-                m2.metric("Turn Index", str(chat_state.get("turn_index", 0)))
-                m3.metric("Terminal Status", str(chat_state.get("terminal_status") or "Active"))
-                m4.metric("Human Handoff", str(chat_state.get("human_handoff_required", False)))
-                st.caption(f"Conversation ID: `{chat_state.get('conversation_id')}`")
-
-                for msg in chat_state.get("messages", []):
-                    st.chat_message(msg["role"]).write(msg["content"])
-
-                if chat_state.get("terminal_status"):
-                    st.info(
-                        f"Session finished (`{chat_state['terminal_status']}`): "
-                        f"{chat_state.get('decision_reason')}. "
-                        "Click 'Start New Chat for This Visit' or select another visit."
-                    )
-                else:
-                    if b2.button("Simulate No Answer", key=f"no_ans_{vid_key}"):
-                        next_state = dict(chat_state)
-                        next_state["simulate_no_answer"] = True
-                        st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
-                            settings=settings,
-                            use_live_gemini=use_live_gemini,
-                            state=next_state,  # type: ignore[arg-type]
-                        )
-                        st.rerun()
-
-                    user_reply = st.chat_input(
-                        "Reply as customer (1 Confirm, 2 Cancel, 3 Reschedule, or EN/HI text)..."
-                    )
-                    if user_reply:
-                        next_state = dict(chat_state)
-                        next_state["customer_inputs"] = [
-                            *chat_state.get("customer_inputs", []),
-                            user_reply.strip(),
-                        ]
-                        st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
-                            settings=settings,
-                            use_live_gemini=use_live_gemini,
-                            state=next_state,  # type: ignore[arg-type]
-                        )
-                        st.rerun()
-
-                with st.expander("Structured State & Decision Details", expanded=False):
-                    st.json(
-                        {
-                            "collected_details": chat_state.get("collected_details"),
-                            "decision_reason": chat_state.get("decision_reason"),
-                            "decision_handoff_payload": chat_state.get("decision_handoff_payload"),
-                        }
-                    )
-
-            else:
-                turns_raw = st.text_area(
-                    "Simulated Customer Turns (one per line)",
-                    value="1\nAC blowing warm air near Indiranagar Metro, 09:00-11:00",
-                    height=100,
+            if chat_state.get("terminal_status"):
+                st.info(
+                    f"**Conversation Complete** ({_status_badge(chat_state['terminal_status'])}): "
+                    f"{chat_state.get('decision_reason')}. "
+                    "Click **Start New Chat** or select another appointment above."
                 )
-                if "sim_run_counter" not in st.session_state:
-                    st.session_state["sim_run_counter"] = 0
-
-                if st.button("Run LangGraph Simulation", type="primary"):
-                    turns = [line.strip() for line in turns_raw.splitlines() if line.strip()]
-                    if not turns:
-                        turns = [""]
-                    run_key = f"{selected_visit.visit_id}:{st.session_state['sim_run_counter']}"
-                    st.session_state["sim_run_counter"] += 1
-                    batch_state: ConversationState = {
-                        "run_id": f"batch-{uuid.uuid4().hex[:8]}",
-                        "conversation_id": f"ui-{run_key}-{uuid.uuid4().hex[:6]}",
-                        "visit_id": str(selected_visit.visit_id),
-                        "customer_id": str(selected_visit.customer_id),
-                        "customer_name": selected_visit.customer.name,
-                        "appliance_type": selected_visit.appliance_type,
-                        "scheduled_date": selected_visit.scheduled_date.isoformat(),
-                        "original_time_slot": selected_visit.original_time_slot,
-                        "language": selected_visit.customer.preferred_language,
-                        "customer_inputs": turns,
-                        "turn_index": 0,
-                        "processed_turn_ids": [],
-                        "call_attempts": 0,
-                        "max_call_attempts": 3,
-                        "clarification_attempts": 0,
-                        "max_clarification_attempts": 2,
-                        "collected_details": {},
-                        "messages": [],
-                        "human_handoff_required": False,
-                        "interactive_mode": False,
-                    }
-                    st.session_state["last_sim_result"] = _invoke_graph_turn(
+            else:
+                user_reply = st.chat_input(
+                    "Reply as customer (1 Confirm, 2 Cancel, 3 Reschedule, or English/Hindi message)..."
+                )
+                if user_reply:
+                    next_state = dict(chat_state)
+                    next_state["customer_inputs"] = [
+                        *chat_state.get("customer_inputs", []),
+                        user_reply.strip(),
+                    ]
+                    st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
                         settings=settings,
-                        use_live_gemini=use_live_gemini,
-                        state=batch_state,
+                        state=next_state,  # type: ignore[arg-type]
                     )
+                    st.rerun()
 
-                if "last_sim_result" in st.session_state:
-                    res = st.session_state["last_sim_result"]
-                    st.subheader("Simulation Outcome")
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("Terminal Status", str(res.get("terminal_status")))
-                    c2.metric("Human Handoff", str(res.get("human_handoff_required")))
-                    c3.metric("Call Attempts", str(res.get("call_attempts", 0)))
-                    st.info(f"Decision Reason: {res.get('decision_reason')}")
-                    st.json(
-                        {
-                            "collected_details": res.get("collected_details"),
-                            "decision_handoff_payload": res.get("decision_handoff_payload"),
-                        }
-                    )
-                    for msg in res.get("messages", []):
-                        st.chat_message(msg["role"]).write(msg["content"])
+            with st.expander("Technical Diagnostics (Optional)", expanded=False):
+                st.json(
+                    {
+                        "conversation_id": chat_state.get("conversation_id"),
+                        "stage": chat_state.get("current_stage"),
+                        "turn_index": chat_state.get("turn_index"),
+                        "terminal_status": chat_state.get("terminal_status"),
+                        "human_handoff_required": chat_state.get("human_handoff_required"),
+                        "collected_details": chat_state.get("collected_details"),
+                        "decision_reason": chat_state.get("decision_reason"),
+                        "decision_handoff_payload": chat_state.get("decision_handoff_payload"),
+                    }
+                )
 
     with tab_manage:
-        st.subheader("Register Customer & Book Appointment (PostgreSQL)")
+        st.subheader("Register Customer & Book Appointment")
         st.caption(
-            "Technicians are preloaded idempotently. Customers are deduplicated by normalized phone."
+            "Technicians are preloaded by skill. Customers are matched by phone number to avoid duplicates."
         )
         cust_mode = st.radio(
             "Customer Selection",
@@ -524,7 +470,6 @@ def main() -> None:
             "2. Appliance Type", [a.value for a in ApplianceType], key="book_appliance_first"
         )
 
-        # Query only genuinely available slots for (b_date, b_appliance)
         _eng_slots = create_postgres_engine(settings.database_url)
         try:
             with get_db_session(create_session_factory(_eng_slots)) as _s_slots:
@@ -540,7 +485,7 @@ def main() -> None:
         else:
             st.warning(
                 f"All slots are currently full for {b_appliance} on {b_date}. "
-                "Please select another date or submit below to add to the Waiting List / Human Handoff."
+                "Please select another date or add the customer to the Waiting List."
             )
 
         with st.form("manual_booking_form", clear_on_submit=False):
@@ -668,7 +613,7 @@ def main() -> None:
                         engine.dispose()
 
     with tab_bookings:
-        st.subheader("Live PostgreSQL Bookings & Technician Schedule")
+        st.subheader("Bookings & Technician Schedule")
         sched_date = st.date_input("View Schedule Date", value=data["tomorrow"], key="sched_date_pick")
         scoped_for_date = [v for v in scoped_visits if v.scheduled_date == sched_date]
 
@@ -736,7 +681,7 @@ def main() -> None:
                 ]
             )
         with col_h:
-            st.subheader("Human Handoff Queue (MongoDB)")
+            st.subheader("Human Handoff Queue")
             if data["handoff_logs"]:
                 st.table(
                     [

@@ -39,6 +39,11 @@ def test_streamlit_interactive_chat_lifecycle_and_no_duplicate_reruns(
     at.run()
     assert not at.exception
 
+    # Verify developer/batch/API-key controls are absent from the polished UI
+    sidebar_labels = [c.label for c in at.sidebar.checkbox] + [r.label for r in at.sidebar.radio]
+    assert "Use Live Gemini API" not in sidebar_labels
+    assert "Simulator Mode" not in sidebar_labels
+
     # Initial idle state: greeting shown, stage=calling, turn_index=0, NOT no_answer
     sessions = at.session_state["chat_sessions"]
     assert len(sessions) == 1

@@ -30,7 +30,7 @@ PostgreSQL holds the canonical transactional state; MongoDB stores rich conversa
 
 ---
 
-## 3. Established Business Rules (For Phase 2+ Agents)
+## 3. Established Business Rules
 
 1. **No answer** (`no_answer`) must **not** automatically cancel an appointment.
 2. An **unclear or contradictory response** must transition to `clarification_required`.
@@ -44,16 +44,17 @@ PostgreSQL holds the canonical transactional state; MongoDB stores rich conversa
 
 ---
 
-## 4. Planned Multi-Agent Workflow (Phase 2+)
+## 4. Implemented Multi-Agent Workflow
 
 ```mermaid
 flowchart LR
     V["Pending Visit (PostgreSQL)"] --> CA["1. Calling Agent (Simulated Text, EN/HI)"]
-    CA --> DA["2. Detail Agent + FAISS RAG"]
-    DA --> DEC["3. Decision Agent (Business Rules)"]
+    CA -->|"FAQ"| RAG["FAISS Grounded FAQ"]
+    CA -->|"Confirm / Reschedule"| DA["2. Detail Agent (Gemini + Pydantic)"]
+    DA -->|"Valid Details"| DEC["3. Decision Agent (Deterministic Scheduling)"]
     DEC -->|"Confirmed"| PG1["Update visit=confirmed"]
     DEC -->|"Reschedule"| PG2["Transactional slot swap in final_schedule"]
-    DEC -->|"Cancelled"| PG3["Release slot & check waiting_list"]
+    DEC -->|"Cancelled"| PG3["Release slot & backfill waiting_list"]
     DEC -->|"Urgent / Unclear"| HH["Flag human_handoff"]
     DEC --> MG["Log reason to MongoDB agent_decision_logs"]
 ```

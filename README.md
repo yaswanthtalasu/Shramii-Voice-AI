@@ -4,7 +4,31 @@ An AI-powered field-service appointment management system for a home appliance r
 
 ---
 
-## 1. Project Objective
+## 1. System Architecture & Workflow
+
+```mermaid
+flowchart TD
+    UI["Streamlit UI (Interactive Chat & Customer Booking)"] --> LG["LangGraph State Coordinator"]
+    LG --> CA["Calling Agent (1=Confirm, 2=Cancel, 3=Reschedule, No-Answer, Opt-Out)"]
+    CA -->|"Urgent / Exhausted Retries"| HH["Human Handoff Queue"]
+    CA -->|"Opt-Out (EN/HI)"| PG_OPT["PostgreSQL (do_not_call=True, Visit Kept)"]
+    CA -->|"FAQ Question"| RAG["FAISS Grounded FAQ Retriever"]
+    RAG -->|"Answerable [source_id]"| CA
+    RAG -->|"Unknown Price / Out of Scope"| HH
+    CA -->|"Cancel"| DEC["Decision Agent (Deterministic Python Scheduling)"]
+    CA -->|"Confirm / Reschedule"| DA["Detail Agent (Gemini Structured Extraction)"]
+    DA -->|"Safety Hazard / Max Clarifications"| HH
+    DA -->|"Valid Details & Slot"| DEC
+    DEC --> PG["PostgreSQL (Visits, Technicians, Waitlist, Final Schedule)"]
+    DEC --> MG["MongoDB (Transcripts, Extracted Details, Decision Logs)"]
+    LG --> LS["LangSmith Traces"]
+```
+
+For full entity relationships, business rules, and external booking platform integration contracts, see [System Architecture](docs/architecture.md) and [Integration Design](docs/integration_design.md).
+
+---
+
+## 2. Project Objective
 
 Automate daily appointment confirmation, detail collection, rescheduling, and waiting-list backfill for:
 - **10 customer visits** booked for tomorrow (`Asia/Kolkata`)
@@ -12,14 +36,14 @@ Automate daily appointment confirmation, detail collection, rescheduling, and wa
 - **4 waiting-list customers** eligible for freed slots
 - **English (`en`) & Hindi (`hi`)** customer conversations
 
-### Multi-Agent Architecture
+### Multi-Agent Responsibilities
 1. **Calling Agent** — Sends simulated outgoing confirmation prompts (`1` Confirm, `2` Cancel, `3` Reschedule), enforces bounded retries, preserves visits on no-answer, and persists `do_not_call` opt-outs without cancelling existing appointments.
 2. **Detail Agent + FAISS RAG** — Extracts structured appliance issues, landmarks, and exact time slots (`09:00-11:00`, `11:00-13:00`, `14:00-16:00`, `16:00-18:00`) in English/Hindi, handles contradictions and vague times via bounded clarification, escalates safety hazards immediately, and answers grounded FAQs with `[source_id]` citations without inventing prices.
 3. **Decision Agent** — Executes deterministic, ACID-compliant PostgreSQL scheduling updates (`confirm`, `cancel` + priority/FIFO waiting-list backfill, atomic `reschedule`) and logs one-line audit reasons to MongoDB.
 
 ---
 
-## 2. Why Both PostgreSQL and MongoDB Are Used
+## 3. Why Both PostgreSQL and MongoDB Are Used
 
 | Database | Role | Key Responsibilities |
 | :--- | :--- | :--- |
@@ -28,7 +52,7 @@ Automate daily appointment confirmation, detail collection, rescheduling, and wa
 
 ---
 
-## 3. Project Structure
+## 4. Project Structure
 
 ```text
 shramii-voice-ai-agent/
@@ -51,7 +75,7 @@ shramii-voice-ai-agent/
 
 ---
 
-## 4. Quick Setup & Launch (Windows PowerShell)
+## 5. Quick Setup & Launch (Windows PowerShell)
 
 1. **Create & activate Python 3.11 environment:**
    ```powershell
@@ -73,7 +97,7 @@ shramii-voice-ai-agent/
 
 ---
 
-## 5. Reference Database Queries
+## 6. Reference Database Queries
 
 ### Tomorrow's Schedule Grouped by Technician (PostgreSQL)
 
@@ -115,14 +139,14 @@ db.agent_decision_logs
 
 ---
 
-## 6. LangSmith Verification Traces
+## 7. LangSmith Verification Traces
 
 - **Successful Confirmation Trace:** <https://aws.smith.langchain.com/public/e9a312a6-180a-44b8-bb1b-f0584736d955/r/32721ac0-7bd0-44f1-938e-419e74bae5c8?start_time=2026-12-29T12%3A27%3A52.343398Z>
 - **Escalated / Human Handoff Trace:** <https://aws.smith.langchain.com/public/8e2e9059-759b-4172-b35f-caa86d9adcdf/r/f20f679b-5ed1-4fee-b88c-fafd49db4bab?start_time=2026-12-29T12%3A27%3A52.58009Z>
 
 ---
 
-## 7. Documentation
+## 8. Documentation
 
 - [System Architecture & Business Rules](docs/architecture.md)
 - [Booking Platform Integration Design](docs/integration_design.md)
