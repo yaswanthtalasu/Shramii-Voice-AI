@@ -16,6 +16,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(mongodb(?:\+srv)?://[^:\s]+:)[^@\s]+(@)"),
         r"\1[REDACTED_PASSWORD]\2",
     ),
+    (
+        re.compile(r"(?:\+?91[\-\s]?)?[6-9]\d{9}"),
+        "[REDACTED_PHONE]",
+    ),
 )
 
 

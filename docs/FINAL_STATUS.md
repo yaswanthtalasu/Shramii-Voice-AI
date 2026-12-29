@@ -13,7 +13,7 @@
 | **Phase 2: Calling & Detail Agents (LangGraph)** | **PASS** | `app/agents/calling_agent.py`, `app/agents/detail_agent.py`, `app/agents/llm_adapter.py`, `app/workflows/phase2_graph.py`. EN, Romanized Hindi, Devanagari Hindi, bounded retries, prompt-injection & secret redaction (`app/services/logging_utils.py`), answerable FAQ context resume. `tests/unit/test_phase2_workflow.py` (14/14) **PASSED**. Live `GeminiDetailExtractor` (`gemini-3.5-flash-lite`) **PASSED** (`GEMINI_LIVE_OK: 09:00-11:00 True True`). |
 | **Phase 3: Decision Agent & Scheduling** | **PASS** | `app/services/scheduling_service.py` (row locks `FOR UPDATE`, savepoints `begin_nested()`, idempotent same-slot reschedule, opted-out waiting-list filtering, genuinely freed technician slot backfill), `app/agents/decision_agent.py`, `app/workflows/appointment_graph.py` (`run_id` tracking, real Decision Agent audit persistence, post-commit MongoDB retry/reconciliation). `tests/integration/test_phase3_scheduling.py` (5/5) **PASSED**. |
 | **Phase 4: Grounded FAISS RAG & FAQ** | **PASS** | `app/rag/faq_rag.py`, `data/knowledge_base/appliance_faq.json` (`FAQ-001`–`FAQ-008`). Real `faiss.IndexFlatIP`, `min_score=0.25`, explicit `[source_id]` citations, uncertainty escalation on unknown repair cost (`FAQ-003`), prompt-injection defense. `tests/unit/test_phase4_rag.py` (5/5) **PASSED**. |
-| **Phase 5: Streamlit Simulator & LangSmith** | **PASS** (UI) / **BLOCKED** (LangSmith Traces — REQUIRED) | `app/ui/streamlit_app.py` verified live (`STREAMLIT_HEALTH: 200 ok` on `/_stcore/health`) with **Interactive Chat (Default)** (`st.chat_message` / `st.chat_input`, per-visit `conversation_id`, clean pause/resume, explicit `Simulate No Answer`, non-fabricating fallback) + **Batch / Scenario Test** mode. `tests/unit/test_interactive_chat.py` (4/4 **PASSED**). `LANGSMITH_API_KEY` is present in `.env`, but `https://api.smith.langchain.com/runs/multipart` returned `403 Client Error: Forbidden`, so **REQUIRED** remote trace links remain **BLOCKED** until an authorized LangSmith key is provided. |
+| **Phase 5: Streamlit Simulator & LangSmith** | **PASS** (UI & Browser) / **BLOCKED** (LangSmith Ingest 403 — REQUIRED) | `app/ui/streamlit_app.py` verified live in browser at `http://localhost:8501` (`Stage: calling` → `Turn 0` → submit `"1"` → `Stage: detail` → `Turn 1`; `Customers & New Booking` and `Bookings & Schedule` tabs verified). `tests/integration/test_streamlit_apptest.py` (1/1) & `tests/unit/test_interactive_chat.py` (4/4) **PASSED**. `LANGSMITH_API_KEY` (`lsv2_tr_...`) is present in `.env`, so sidebar shows LangSmith Active, but `https://api.smith.langchain.com/runs/multipart` returned `403 Client Error: Forbidden`; **REQUIRED** remote trace links remain **BLOCKED** until an authorized LangSmith key/region is provided. |
 | **Phase 6: 8 Scenarios, JSONL & Docs** | **PASS** (Tests/Docs) / **PENDING** (Video & GitHub Repo Link) | `tests/integration/test_8_assignment_scenarios.py` (8/8 **PASSED** against real PG 17 + MongoDB 8.2), `data/training/extraction_examples.jsonl` (10 valid JSONL lines, unignored in `.gitignore`), `docs/integration_design.md`, `docs/demo_and_review_guide.md`, `README.md`. 3-minute demo video and GitHub repository URL remain **PENDING**. |
 
 ---
@@ -42,11 +42,11 @@
 
 ## 4. Full Test Suite Summary (`pytest -v`)
 
-- **Total:** **48 passed, 0 failed, 0 skipped**
+- **Total:** **52 passed, 0 failed, 0 skipped**
   - Unit tests (`tests/unit/`): **29 passed** (including 4 interactive chat pause/resume & non-fabricating fallback tests)
-  - Integration tests (`tests/integration/` against real PostgreSQL 17 `shramii_db_test` & MongoDB 8.2 `shramii_voice_ai_test`): **19 passed**
+  - Integration tests (`tests/integration/` against real PostgreSQL 17 `shramii_db_test` & MongoDB 8.2 `shramii_voice_ai_test`): **23 passed** (including 3 `BookingService` tests & 1 real `AppTest` UI regression)
   - Live Gemini (`gemini-3.5-flash-lite`) structured Hindi extraction: **PASSED**
-  - Live Streamlit `/_stcore/health`: **200 OK**
+  - Live Browser UI (`http://localhost:8501`): **PASSED** (Interactive Chat `calling` → `detail`, Customer/Booking form, and Bookings tab verified)
 
 ---
 

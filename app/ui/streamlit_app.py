@@ -1,10 +1,11 @@
-"""Phase 5 Streamlit Interactive Chat Simulator & Operations Dashboard."""
+"""Phase 5 Streamlit Interactive Chat Simulator, Customer/Booking Manager & Dashboard."""
 
 from __future__ import annotations
 
 import re
 import sys
 import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -17,14 +18,14 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.agents.llm_adapter import GeminiDetailExtractor
-from app.config import ConfigurationError, get_settings
-from app.constants import TimeSlot
+from app.config import ConfigurationError, load_settings
+from app.constants import ApplianceType, Language, TimeSlot, VisitStatus, WaitingListPriority
 from app.database.mongodb import (
     check_mongo_connection,
     create_mongo_client,
     get_mongo_database,
 )
-from app.database.models.tables import FinalSchedule, Visit, WaitingListEntry
+from app.database.models.tables import Customer, FinalSchedule, Technician, Visit, WaitingListEntry
 from app.database.postgres import (
     check_postgres_connection,
     create_postgres_engine,
@@ -35,12 +36,19 @@ from app.database.repositories.mongo_repo import MongoRepository
 from app.database.repositories.postgres_repo import PostgresRepository
 from app.rag.faq_rag import ApplianceFAQRAG
 from app.schemas.conversation import DetailExtractionResult
+from app.services.booking_service import (
+    BookingService,
+    ensure_technicians_preloaded,
+    is_seeded_mock_visit,
+)
 from app.services.mock_data import get_tomorrow_ist
 from app.services.ports import DetailExtractorLLM
 from app.services.scheduling_service import SchedulingService
 from app.services.tracing import configure_langsmith_tracing
 from app.workflows.appointment_graph import build_end_to_end_graph
 from app.workflows.phase2_graph import ConversationState
+
+STATE_SCHEMA_VERSION = 2
 
 _LANDMARK_PATTERN = re.compile(
     r"((?:near|opposite|behind|next\s+to)\s+[^,.\n]+|"
@@ -93,7 +101,6 @@ class SafeSimulatorFallbackLLM(DetailExtractorLLM):
         landmark_match = _LANDMARK_PATTERN.search(customer_text)
         extracted_landmark = landmark_match.group(1).strip() if landmark_match else None
 
-        # Only extract issue if text is not solely a slot/landmark fragment
         issue_candidate = customer_text.strip()
         if slot and issue_candidate == slot.value:
             issue_candidate = ""
@@ -108,21 +115,38 @@ class SafeSimulatorFallbackLLM(DetailExtractorLLM):
         )
 
 
-def _load_dashboard_data(database_url: str, mongodb_uri: str, mongodb_db: str) -> dict[str, Any]:
+def _load_dashboard_data(
+    database_url: str,
+    mongodb_uri: str,
+    mongodb_db: str,
+    target_date: date | None = None,
+) -> dict[str, Any]:
     tomorrow = get_tomorrow_ist()
     engine = create_postgres_engine(database_url)
     factory = create_session_factory(engine)
     mongo_client = create_mongo_client(mongodb_uri)
     try:
         with get_db_session(factory) as session:
-            visits = list(
-                session.scalars(
-                    select(Visit)
-                    .options(joinedload(Visit.customer))
-                    .where(Visit.scheduled_date == tomorrow)
-                    .order_by(Visit.original_time_slot, Visit.visit_id)
-                )
+            ensure_technicians_preloaded(session)
+            customers = list(
+                session.scalars(select(Customer).order_by(Customer.created_at.desc()))
             )
+            technicians = list(
+                session.scalars(select(Technician).order_by(Technician.name.asc()))
+            )
+            visit_stmt = (
+                select(Visit)
+                .options(
+                    joinedload(Visit.customer),
+                    joinedload(Visit.final_schedule).joinedload(FinalSchedule.technician),
+                )
+                .order_by(Visit.scheduled_date.asc(), Visit.original_time_slot.asc())
+            )
+            if target_date is not None:
+                visit_stmt = visit_stmt.where(Visit.scheduled_date == target_date)
+            visits = list(session.scalars(visit_stmt))
+
+            sched_date = target_date or tomorrow
             schedule = list(
                 session.scalars(
                     select(FinalSchedule)
@@ -130,7 +154,7 @@ def _load_dashboard_data(database_url: str, mongodb_uri: str, mongodb_db: str) -
                         joinedload(FinalSchedule.technician),
                         joinedload(FinalSchedule.visit).joinedload(Visit.customer),
                     )
-                    .where(FinalSchedule.scheduled_date == tomorrow)
+                    .where(FinalSchedule.scheduled_date == sched_date)
                     .order_by(FinalSchedule.technician_id, FinalSchedule.time_slot)
                 )
             )
@@ -141,6 +165,7 @@ def _load_dashboard_data(database_url: str, mongodb_uri: str, mongodb_db: str) -
                     .order_by(WaitingListEntry.priority, WaitingListEntry.created_at)
                 )
             )
+            audit_summary = BookingService(session).audit_database_records()
 
         db = get_mongo_database(mongo_client, mongodb_db)
         handoff_logs = list(
@@ -149,12 +174,22 @@ def _load_dashboard_data(database_url: str, mongodb_uri: str, mongodb_db: str) -
             .sort("timestamp", -1)
             .limit(20)
         )
+        recent_decisions = list(
+            db["agent_decision_logs"]
+            .find({}, {"_id": 0})
+            .sort("timestamp", -1)
+            .limit(20)
+        )
         return {
             "tomorrow": tomorrow,
+            "customers": customers,
+            "technicians": technicians,
             "visits": visits,
             "schedule": schedule,
             "waiting": waiting,
             "handoff_logs": handoff_logs,
+            "recent_decisions": recent_decisions,
+            "audit": audit_summary,
         }
     finally:
         mongo_client.close()
@@ -192,14 +227,17 @@ def _invoke_graph_turn(
                 scheduling_service=scheduling,
                 faq_port=ApplianceFAQRAG(),
             )
-            return graph.invoke(state)
+            result = dict(graph.invoke(state))
+            result["schema_version"] = STATE_SCHEMA_VERSION
+            return result  # type: ignore[return-value]
     finally:
         mongo_client.close()
         engine.dispose()
 
 
-def _new_interactive_state(visit: Visit) -> ConversationState:
+def _new_interactive_state(visit: Visit) -> dict[str, Any]:
     return {
+        "schema_version": STATE_SCHEMA_VERSION,
         "run_id": f"ui-run-{uuid.uuid4().hex[:10]}",
         "conversation_id": f"chat-{str(visit.visit_id)[:8]}-{uuid.uuid4().hex[:6]}",
         "visit_id": str(visit.visit_id),
@@ -218,6 +256,7 @@ def _new_interactive_state(visit: Visit) -> ConversationState:
         "max_clarification_attempts": 2,
         "collected_details": {},
         "messages": [],
+        "terminal_status": None,
         "human_handoff_required": False,
         "interactive_mode": True,
         "current_stage": "init",
@@ -232,7 +271,7 @@ def main() -> None:
     st.caption("Text-based multi-agent workflow (LangGraph + PostgreSQL + MongoDB + FAISS RAG)")
 
     try:
-        settings = get_settings()
+        settings = load_settings()
     except ConfigurationError as exc:
         st.error(f"Configuration error: {exc}")
         return
@@ -265,6 +304,11 @@ def main() -> None:
             ["Interactive Chat (Default)", "Batch / Scenario Test"],
             index=0,
         )
+        dataset_scope = st.radio(
+            "Booking View Scope",
+            ["All Bookings", "User-Created Only", "Demo Benchmark (10 Mock)"],
+            index=0,
+        )
 
     if not (pg_ok and mg_ok):
         st.warning("Both PostgreSQL and MongoDB must be online to run live dashboard persistence.")
@@ -274,18 +318,33 @@ def main() -> None:
         settings.database_url, settings.mongodb_uri, settings.mongodb_database
     )
 
-    tab_sim, tab_sched, tab_wait = st.tabs(
-        ["Text Simulator", "Tomorrow Schedule (By Technician)", "Waiting List & Human Handoff"]
+    all_visits: list[Visit] = data["visits"]
+    if dataset_scope == "User-Created Only":
+        scoped_visits = [v for v in all_visits if not is_seeded_mock_visit(v.visit_id)]
+    elif dataset_scope == "Demo Benchmark (10 Mock)":
+        scoped_visits = [v for v in all_visits if is_seeded_mock_visit(v.visit_id)]
+    else:
+        scoped_visits = all_visits
+
+    tab_sim, tab_manage, tab_bookings, tab_wait = st.tabs(
+        [
+            "Text Simulator",
+            "Customers & New Booking",
+            "Bookings & Schedule",
+            "Waiting List & Human Handoff",
+        ]
     )
 
     with tab_sim:
-        visits = data["visits"]
-        if not visits:
-            st.info("No visits found for tomorrow. Run `python scripts/seed_data.py` first.")
+        if not scoped_visits:
+            st.info(
+                "No visits in the selected scope. Add a customer/booking in 'Customers & New Booking' "
+                "or switch Booking View Scope."
+            )
         else:
             visit_labels = {
-                f"{v.customer.name} | {v.appliance_type} | {v.original_time_slot} | [{v.status}]": v
-                for v in visits
+                f"{v.customer.name} | {v.appliance_type} | {v.scheduled_date} {v.original_time_slot} | [{v.status}]": v
+                for v in scoped_visits
             }
             selected_label = st.selectbox("Select Booked Visit", list(visit_labels.keys()))
             selected_visit = visit_labels[selected_label]
@@ -294,6 +353,18 @@ def main() -> None:
             if sim_mode == "Interactive Chat (Default)":
                 if "chat_sessions" not in st.session_state:
                     st.session_state["chat_sessions"] = {}
+
+                existing_state = st.session_state["chat_sessions"].get(vid_key)
+                if (
+                    existing_state is None
+                    or existing_state.get("schema_version") != STATE_SCHEMA_VERSION
+                ):
+                    init_s = _new_interactive_state(selected_visit)
+                    st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
+                        settings=settings,
+                        use_live_gemini=use_live_gemini,
+                        state=init_s,  # type: ignore[arg-type]
+                    )
 
                 col_info, col_actions = st.columns([3, 2])
                 with col_info:
@@ -309,19 +380,11 @@ def main() -> None:
                         st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
                             settings=settings,
                             use_live_gemini=use_live_gemini,
-                            state=init_s,
+                            state=init_s,  # type: ignore[arg-type]
                         )
                         st.rerun()
 
-                if vid_key not in st.session_state["chat_sessions"]:
-                    init_s = _new_interactive_state(selected_visit)
-                    st.session_state["chat_sessions"][vid_key] = _invoke_graph_turn(
-                        settings=settings,
-                        use_live_gemini=use_live_gemini,
-                        state=init_s,
-                    )
-
-                chat_state: ConversationState = st.session_state["chat_sessions"][vid_key]
+                chat_state: dict[str, Any] = st.session_state["chat_sessions"][vid_key]
 
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Stage", str(chat_state.get("current_stage", "init")))
@@ -337,7 +400,7 @@ def main() -> None:
                     st.info(
                         f"Session finished (`{chat_state['terminal_status']}`): "
                         f"{chat_state.get('decision_reason')}. "
-                        "Click 'Start New Chat for This Visit' or select another sample visit."
+                        "Click 'Start New Chat for This Visit' or select another visit."
                     )
                 else:
                     if b2.button("Simulate No Answer", key=f"no_ans_{vid_key}"):
@@ -376,7 +439,6 @@ def main() -> None:
                     )
 
             else:
-                # Batch / Scenario Test Mode (retained unchanged for all assignment scenarios)
                 turns_raw = st.text_area(
                     "Simulated Customer Turns (one per line)",
                     value="1\nAC blowing warm air near Indiranagar Metro, 09:00-11:00",
@@ -436,22 +498,169 @@ def main() -> None:
                     for msg in res.get("messages", []):
                         st.chat_message(msg["role"]).write(msg["content"])
 
-    with tab_sched:
-        st.subheader(f"Schedule for {data['tomorrow'].isoformat()} (Asia/Kolkata)")
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for alloc in data["schedule"]:
-            t_name = f"{alloc.technician.name} ({', '.join(alloc.technician.specialization)})"
-            grouped.setdefault(t_name, []).append(
-                {
-                    "Time Slot": alloc.time_slot,
-                    "Customer": alloc.visit.customer.name,
-                    "Appliance": alloc.visit.appliance_type,
-                    "Visit Status": alloc.visit.status,
-                }
-            )
-        for tech_label, rows in grouped.items():
-            st.markdown(f"#### {tech_label}")
-            st.table(rows)
+    with tab_manage:
+        st.subheader("Register Customer & Book Appointment (PostgreSQL)")
+        st.caption(
+            "Technicians are preloaded idempotently. Customers are deduplicated by normalized phone."
+        )
+        cust_mode = st.radio(
+            "Customer Selection",
+            ["Add / Lookup by Phone", "Select Existing Customer"],
+            horizontal=True,
+        )
+
+        selected_existing_cust: Customer | None = None
+        if cust_mode == "Select Existing Customer" and data["customers"]:
+            cust_map = {
+                f"{c.name} ({c.phone_number}, {c.preferred_language})": c
+                for c in data["customers"]
+            }
+            c_label = st.selectbox("Existing Customer", list(cust_map.keys()))
+            selected_existing_cust = cust_map[c_label]
+
+        with st.form("manual_booking_form", clear_on_submit=False):
+            if selected_existing_cust is None:
+                c_name = st.text_input("Customer Name")
+                c_phone = st.text_input("Phone Number (e.g. +919876543210 or 9876543210)")
+                c_lang = st.selectbox("Preferred Language", [Language.ENGLISH.value, Language.HINDI.value])
+                c_addr = st.text_input("Address / Landmark")
+            else:
+                st.info(
+                    f"Using existing customer: {selected_existing_cust.name} "
+                    f"({selected_existing_cust.phone_number})"
+                )
+                c_name = selected_existing_cust.name
+                c_phone = selected_existing_cust.phone_number
+                c_lang = selected_existing_cust.preferred_language
+                c_addr = selected_existing_cust.address
+
+            col_a, col_d, col_s = st.columns(3)
+            b_appliance = col_a.selectbox("Appliance Type", [a.value for a in ApplianceType])
+            b_date = col_d.date_input("Scheduled Date", value=data["tomorrow"])
+            b_slot = col_s.selectbox("Time Slot", [s.value for s in TimeSlot])
+            submitted = st.form_submit_button("Create Persistent Booking", type="primary")
+
+        if submitted:
+            engine = create_postgres_engine(settings.database_url)
+            factory = create_session_factory(engine)
+            try:
+                with get_db_session(factory) as session:
+                    bsvc = BookingService(session)
+                    if selected_existing_cust is None:
+                        cust_obj, created_cust = bsvc.register_or_get_customer(
+                            name=c_name,
+                            phone_number=c_phone,
+                            preferred_language=Language(c_lang),
+                            address=c_addr,
+                        )
+                    else:
+                        cust_obj, created_cust = selected_existing_cust, False
+
+                    outcome = bsvc.create_booking(
+                        customer_id=cust_obj.customer_id,
+                        appliance_type=b_appliance,
+                        scheduled_date=b_date,
+                        time_slot=TimeSlot(b_slot),
+                    )
+                    st.session_state["last_booking_feedback"] = {
+                        "created_cust": created_cust,
+                        "customer_id": str(cust_obj.customer_id),
+                        "appliance": b_appliance,
+                        "date": b_date.isoformat(),
+                        "slot": b_slot,
+                        "created": outcome.created,
+                        "duplicate": outcome.duplicate_detected,
+                        "slot_full": outcome.slot_full,
+                        "alternatives": list(outcome.available_alternatives),
+                        "message": outcome.message,
+                    }
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"Validation error: {exc}")
+            finally:
+                engine.dispose()
+
+        fb = st.session_state.get("last_booking_feedback")
+        if fb:
+            if fb["created"]:
+                st.success(fb["message"])
+            elif fb["duplicate"]:
+                st.warning(fb["message"])
+            elif fb["slot_full"]:
+                st.warning(
+                    f"{fb['message']} Available alternatives: "
+                    f"{', '.join(fb['alternatives']) or 'None'}"
+                )
+                if st.button("Add Customer to Waiting List for This Slot"):
+                    engine = create_postgres_engine(settings.database_url)
+                    factory = create_session_factory(engine)
+                    try:
+                        with get_db_session(factory) as session:
+                            entry, added = BookingService(session).add_to_waiting_list(
+                                customer_id=uuid.UUID(fb["customer_id"]),
+                                appliance_type=fb["appliance"],
+                                preferred_date=date.fromisoformat(fb["date"]),
+                                preferred_time_slot=TimeSlot(fb["slot"]),
+                                priority=WaitingListPriority.MEDIUM,
+                            )
+                            st.success(
+                                "Added to waiting list."
+                                if added
+                                else "Customer is already on the waiting list for this slot."
+                            )
+                    finally:
+                        engine.dispose()
+
+    with tab_bookings:
+        st.subheader("Live PostgreSQL Bookings & Technician Schedule")
+        sched_date = st.date_input("View Schedule Date", value=data["tomorrow"], key="sched_date_pick")
+        scoped_for_date = [v for v in scoped_visits if v.scheduled_date == sched_date]
+
+        active_rows = [
+            {
+                "Visit ID": str(v.visit_id)[:8],
+                "Customer": v.customer.name,
+                "Appliance": v.appliance_type,
+                "Date": v.scheduled_date.isoformat(),
+                "Slot": v.final_schedule.time_slot if v.final_schedule else v.original_time_slot,
+                "Technician": (
+                    v.final_schedule.technician.name
+                    if v.final_schedule and v.final_schedule.technician
+                    else "Unassigned"
+                ),
+                "Status": v.status,
+                "Source": "Benchmark Mock" if is_seeded_mock_visit(v.visit_id) else "User-Created",
+            }
+            for v in scoped_for_date
+            if v.status != VisitStatus.CANCELLED.value
+        ]
+        cancelled_rows = [
+            {
+                "Visit ID": str(v.visit_id)[:8],
+                "Customer": v.customer.name,
+                "Appliance": v.appliance_type,
+                "Date": v.scheduled_date.isoformat(),
+                "Original Slot": v.original_time_slot,
+                "Status": v.status,
+                "Source": "Benchmark Mock" if is_seeded_mock_visit(v.visit_id) else "User-Created",
+            }
+            for v in scoped_for_date
+            if v.status == VisitStatus.CANCELLED.value
+        ]
+
+        st.markdown("#### Active Bookings")
+        if active_rows:
+            st.table(active_rows)
+        else:
+            st.info("No active bookings for this date/scope.")
+        st.markdown("#### Cancelled Bookings")
+        if cancelled_rows:
+            st.table(cancelled_rows)
+        else:
+            st.info("No cancelled bookings for this date/scope.")
+
+        with st.expander("Database Provenance & Duplicate Audit (Read-Only)", expanded=False):
+            st.json(data["audit"])
 
     with tab_wait:
         col_w, col_h = st.columns(2)
@@ -462,6 +671,7 @@ def main() -> None:
                     {
                         "Customer": w.customer.name,
                         "Appliance": w.appliance_type,
+                        "Date": w.preferred_date.isoformat(),
                         "Slot": w.preferred_time_slot,
                         "Priority": w.priority,
                         "Status": w.status,

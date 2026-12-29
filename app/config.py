@@ -28,6 +28,7 @@ class Settings(BaseModel):
     gemini_model: str = Field(default="gemini-3.5-flash-lite")
     langsmith_api_key: str | None = Field(default=None)
     langsmith_project: str = Field(default="shramii-voice-ai-agent")
+    langsmith_endpoint: str | None = Field(default=None)
 
     @field_validator("database_url")
     @classmethod
@@ -86,6 +87,11 @@ def load_settings(env_file: Path | str | None = None) -> Settings:
             gemini_model=os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite",
             langsmith_api_key=os.getenv("LANGSMITH_API_KEY") or None,
             langsmith_project=os.getenv("LANGSMITH_PROJECT") or "shramii-voice-ai-agent",
+            langsmith_endpoint=(
+                os.getenv("LANGSMITH_ENDPOINT")
+                or os.getenv("LANGCHAIN_ENDPOINT")
+                or None
+            ),
         )
     except Exception as exc:
         raise ConfigurationError(f"Invalid configuration: {exc}") from exc

@@ -170,6 +170,8 @@ pytest -v
 
 Includes:
 - **Interactive Chat (Default):** Multi-turn `st.chat_message` / `st.chat_input` session per visit, pausing cleanly between turns without treating idle reruns as no-answer, plus an explicit **Simulate No Answer** button and **Start New Chat for This Visit**.
+- **Customers & New Booking:** Manual customer registration (deduplicated by normalized phone, no silent overwrite), skill-based technician assignment, duplicate booking prevention, and explicit waiting-list fallback.
+- **Bookings & Schedule:** Real PostgreSQL active/cancelled views with **All / User-Created Only / Demo Benchmark (10 Mock)** scope separation and read-only duplicate/provenance audit.
 - **Batch / Scenario Test:** Multi-line batch runner for repeatable scenario verification.
 
 ---
