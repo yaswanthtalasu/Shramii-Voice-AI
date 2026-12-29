@@ -28,3 +28,6 @@ Thumbs.db
 !data/training/extraction_examples.jsonl
 *.faiss
 *.pkl
+
+# Local-only verification script with working DB writes
+scripts/verify_user_scenarios.py

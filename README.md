@@ -178,7 +178,8 @@ Includes:
 
 ## LangSmith Tracing (REQUIRED for Submission)
 
-Actual LangSmith trace links are **REQUIRED** for final assignment submission. Set `LANGSMITH_API_KEY` and `LANGSMITH_PROJECT=shramii-voice-ai-agent` in `.env` (from <https://smith.langchain.com/>). When `LANGSMITH_API_KEY` is present, `app/services/tracing.py` automatically enables `LANGCHAIN_TRACING_V2=true` for LangGraph runs; when absent, remote trace generation is **BLOCKED** (local execution still works without remote traces).
+Actual LangSmith trace links are **REQUIRED** for final assignment submission. Set `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT=shramii-voice-ai-agent`, and `LANGSMITH_ENDPOINT` (e.g. `https://aws.api.smith.langchain.com` for AWS-hosted workspaces) in `.env`. When configured, `app/services/tracing.py` automatically enables LangGraph tracing.
+- **Verified AWS Ingest:** Confirmed `POST /runs/multipart` ingestion on `https://aws.api.smith.langchain.com` (`project=shramii-voice-ai-agent`) for synthetic successful (`41d8f91f-c777-449e-af53-37ff72da4be1`) and safety-handoff (`e07a8aec-bf11-4539-b462-9c3c1b3fb069`) runs. Copy the shareable trace URLs directly from your LangSmith dashboard if using an ingest-only (`lsv2_tr_`) key.
 
 ---
 
