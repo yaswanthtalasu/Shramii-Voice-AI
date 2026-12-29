@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import sys
 import uuid
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import streamlit as st
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload
@@ -19,7 +20,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from app.agents.llm_adapter import GeminiDetailExtractor
 from app.config import ConfigurationError, load_settings
-from app.constants import ApplianceType, Language, TimeSlot, VisitStatus, WaitingListPriority
+from app.constants import (
+    APP_TIMEZONE,
+    ApplianceType,
+    Language,
+    TimeSlot,
+    VALID_TIME_SLOTS,
+    VisitStatus,
+    WaitingListPriority,
+)
 from app.database.mongodb import (
     check_mongo_connection,
     create_mongo_client,
@@ -172,7 +181,7 @@ def _load_dashboard_data(
             db["agent_decision_logs"]
             .find({"human_handoff_required": True}, {"_id": 0})
             .sort("timestamp", -1)
-            .limit(20)
+            .limit(50)
         )
         return {
             "tomorrow": tomorrow,
@@ -335,11 +344,12 @@ def main() -> None:
     else:
         scoped_visits = all_visits
 
-    tab_sim, tab_manage, tab_bookings, tab_wait = st.tabs(
+    tab_sim, tab_manage, tab_bookings, tab_avail, tab_wait = st.tabs(
         [
             "Text Simulator",
             "Customers & New Booking",
             "Bookings & Schedule",
+            "Technician Availability",
             "Waiting List & Human Handoff",
         ]
     )
@@ -614,12 +624,22 @@ def main() -> None:
 
     with tab_bookings:
         st.subheader("Bookings & Technician Schedule")
-        sched_date = st.date_input("View Schedule Date", value=data["tomorrow"], key="sched_date_pick")
-        scoped_for_date = [v for v in scoped_visits if v.scheduled_date == sched_date]
+        available_dates = sorted({v.scheduled_date.isoformat() for v in scoped_visits})
+        if available_dates:
+            st.caption(f"Dates with bookings in current view: {', '.join(available_dates)}")
+
+        col_f1, col_f2 = st.columns([2, 1])
+        sched_date = col_f1.date_input("Filter by Date", value=data["tomorrow"], key="sched_date_pick")
+        show_all_dates = col_f2.checkbox("Show All Dates", value=False, key="sched_all_dates")
+
+        scoped_for_date = (
+            scoped_visits
+            if show_all_dates
+            else [v for v in scoped_visits if v.scheduled_date == sched_date]
+        )
 
         active_rows = [
             {
-                "Visit ID": str(v.visit_id)[:8],
                 "Customer": v.customer.name,
                 "Appliance": v.appliance_type,
                 "Date": v.scheduled_date.isoformat(),
@@ -631,19 +651,20 @@ def main() -> None:
                 ),
                 "Status": v.status,
                 "Source": "Benchmark Mock" if is_seeded_mock_visit(v.visit_id) else "User-Created",
+                "Visit ID": str(v.visit_id)[:8],
             }
             for v in scoped_for_date
             if v.status != VisitStatus.CANCELLED.value
         ]
         cancelled_rows = [
             {
-                "Visit ID": str(v.visit_id)[:8],
                 "Customer": v.customer.name,
                 "Appliance": v.appliance_type,
                 "Date": v.scheduled_date.isoformat(),
                 "Original Slot": v.original_time_slot,
                 "Status": v.status,
                 "Source": "Benchmark Mock" if is_seeded_mock_visit(v.visit_id) else "User-Created",
+                "Visit ID": str(v.visit_id)[:8],
             }
             for v in scoped_for_date
             if v.status == VisitStatus.CANCELLED.value
@@ -651,51 +672,191 @@ def main() -> None:
 
         st.markdown("#### Active Bookings")
         if active_rows:
-            st.table(active_rows)
+            st.dataframe(pd.DataFrame(active_rows), use_container_width=True, hide_index=True)
         else:
             st.info("No active bookings for this date/scope.")
         st.markdown("#### Cancelled Bookings")
         if cancelled_rows:
-            st.table(cancelled_rows)
+            st.dataframe(pd.DataFrame(cancelled_rows), use_container_width=True, hide_index=True)
         else:
             st.info("No cancelled bookings for this date/scope.")
 
         with st.expander("Database Provenance & Duplicate Audit (Read-Only)", expanded=False):
             st.json(data["audit"])
 
-    with tab_wait:
-        col_w, col_h = st.columns(2)
-        with col_w:
-            st.subheader("Waiting List")
-            st.table(
-                [
-                    {
-                        "Customer": w.customer.name,
-                        "Appliance": w.appliance_type,
-                        "Date": w.preferred_date.isoformat(),
-                        "Slot": w.preferred_time_slot,
-                        "Priority": w.priority,
-                        "Status": w.status,
-                    }
-                    for w in data["waiting"]
-                ]
+    with tab_avail:
+        st.subheader("Technician Availability Matrix")
+        st.caption(
+            "Read-only capacity across all persisted allocations (including demo benchmark bookings)."
+        )
+        avail_date = st.date_input(
+            "Availability Date", value=data["tomorrow"], key="avail_date_pick"
+        )
+
+        _eng_av = create_postgres_engine(settings.database_url)
+        try:
+            with get_db_session(create_session_factory(_eng_av)) as _s_av:
+                matrix = SchedulingService(_s_av).get_availability_matrix(avail_date)
+        finally:
+            _eng_av.dispose()
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Available Slots", matrix.available_count)
+        m2.metric("Booked Slots", matrix.booked_count)
+        m3.metric("Unavailable Slots", matrix.unavailable_count)
+        m4.metric("Total Capacity", matrix.total_slots)
+
+        st.markdown(
+            "<div style='display:flex;gap:1rem;flex-wrap:wrap;margin:0.25rem 0 0.75rem 0;font-size:0.85rem;'>"
+            "<span style='background:#CCFBF1;color:#115E59;padding:2px 10px;border-radius:12px;'>Available</span>"
+            "<span style='background:#E0F2FE;color:#075985;padding:2px 10px;border-radius:12px;'>Booked</span>"
+            "<span style='background:#F1F5F9;color:#475569;padding:2px 10px;border-radius:12px;'>Unavailable</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        if not matrix.rows:
+            st.info("No technicians found.")
+        else:
+            matrix_records: list[dict[str, str]] = []
+            for row in matrix.rows:
+                rec: dict[str, str] = {
+                    "Technician": row.technician_name,
+                    "Specializations": ", ".join(row.specialization),
+                    "Status": row.operational_status.replace("_", " ").title(),
+                }
+                for slot_str in VALID_TIME_SLOTS:
+                    rec[slot_str] = row.cells[slot_str].display_text
+                matrix_records.append(rec)
+
+            df_matrix = pd.DataFrame(matrix_records)
+
+            def _style_slot_cell(val: object) -> str:
+                text = str(val)
+                if text == "Available":
+                    return "background-color: #CCFBF1; color: #115E59; font-weight: 600;"
+                if text.startswith("Booked"):
+                    return "background-color: #E0F2FE; color: #075985;"
+                if text.startswith("Unavailable"):
+                    return "background-color: #F1F5F9; color: #475569;"
+                return ""
+
+            styled_matrix = df_matrix.style.map(
+                _style_slot_cell, subset=list(VALID_TIME_SLOTS)
             )
-        with col_h:
-            st.subheader("Human Handoff Queue")
-            if data["handoff_logs"]:
-                st.table(
-                    [
-                        {
-                            "Visit ID": log.get("visit_id", "")[:8],
-                            "Agent": log.get("agent_name"),
-                            "Action": log.get("action"),
-                            "Reason": log.get("decision_reason"),
-                        }
-                        for log in data["handoff_logs"]
-                    ]
-                )
+            st.dataframe(styled_matrix, use_container_width=True, hide_index=True)
+
+    with tab_wait:
+        sub_wait, sub_handoff = st.tabs(["Waiting List", "Human Handoff Queue"])
+
+        with sub_wait:
+            st.subheader("Waiting List")
+            if not data["waiting"]:
+                st.info("No customers are currently on the waiting list.")
             else:
+                wf1, wf2, wf3 = st.columns(3)
+                w_status_filter = wf1.selectbox(
+                    "Status Filter",
+                    ["All", "waiting", "allocated", "cancelled", "expired"],
+                    key="wait_status_filter",
+                )
+                w_priority_filter = wf2.selectbox(
+                    "Priority Filter",
+                    ["All", "high", "medium", "low"],
+                    key="wait_priority_filter",
+                )
+                w_sort_by = wf3.selectbox(
+                    "Sort By",
+                    ["Priority (High → Low)", "Requested Date", "Created Time"],
+                    key="wait_sort_by",
+                )
+
+                prio_order = {"high": 1, "medium": 2, "low": 3}
+                filtered_wait = [
+                    w
+                    for w in data["waiting"]
+                    if (w_status_filter == "All" or w.status == w_status_filter)
+                    and (w_priority_filter == "All" or w.priority == w_priority_filter)
+                ]
+                if w_sort_by == "Priority (High → Low)":
+                    filtered_wait.sort(key=lambda w: (prio_order.get(w.priority, 9), w.created_at))
+                elif w_sort_by == "Requested Date":
+                    filtered_wait.sort(key=lambda w: (w.preferred_date, w.preferred_time_slot))
+                else:
+                    filtered_wait.sort(key=lambda w: w.created_at, reverse=True)
+
+                if not filtered_wait:
+                    st.info("No waiting-list entries match the selected filters.")
+                else:
+                    wait_rows = [
+                        {
+                            "Customer": w.customer.name,
+                            "Appliance": w.appliance_type,
+                            "Requested Date": w.preferred_date.isoformat(),
+                            "Preferred Slot": w.preferred_time_slot,
+                            "Priority": w.priority.title(),
+                            "Status": w.status.title(),
+                        }
+                        for w in filtered_wait
+                    ]
+                    st.dataframe(pd.DataFrame(wait_rows), use_container_width=True, hide_index=True)
+                    with st.expander("Waiting List Reference IDs (Optional)", expanded=False):
+                        st.dataframe(
+                            pd.DataFrame(
+                                [
+                                    {
+                                        "Customer": w.customer.name,
+                                        "Waiting ID": str(w.waiting_id),
+                                        "Customer ID": str(w.customer_id),
+                                    }
+                                    for w in filtered_wait
+                                ]
+                            ),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+        with sub_handoff:
+            st.subheader("Human Handoff Queue")
+            st.caption("Escalated cases ordered newest first from audit logs (no invented resolution statuses).")
+            visit_lookup: dict[str, Visit] = {str(v.visit_id): v for v in data["visits"]}
+            if not data["handoff_logs"]:
                 st.info("No human handoffs logged yet.")
+            else:
+                for idx, log in enumerate(data["handoff_logs"]):
+                    vid_str = str(log.get("visit_id") or "")
+                    matched_visit = visit_lookup.get(vid_str)
+                    if matched_visit is not None:
+                        title_label = (
+                            f"{matched_visit.customer.name} — {matched_visit.appliance_type} "
+                            f"({matched_visit.scheduled_date.isoformat()} · {matched_visit.original_time_slot})"
+                        )
+                    else:
+                        title_label = f"Visit {vid_str[:8] or 'Unknown'}"
+
+                    raw_ts = log.get("timestamp")
+                    ts_display = "N/A"
+                    if isinstance(raw_ts, str):
+                        try:
+                            ts_display = (
+                                datetime.fromisoformat(raw_ts)
+                                .astimezone(APP_TIMEZONE)
+                                .strftime("%Y-%m-%d %H:%M IST")
+                            )
+                        except ValueError:
+                            ts_display = raw_ts
+                    elif isinstance(raw_ts, datetime):
+                        ts_display = raw_ts.astimezone(APP_TIMEZONE).strftime("%Y-%m-%d %H:%M IST")
+
+                    with st.container(border=True):
+                        hc1, hc2, hc3, hc4 = st.columns([2.2, 1.3, 1.2, 1.2])
+                        hc1.markdown(f"**{title_label}**")
+                        hc2.markdown(f"**Time:** {ts_display}")
+                        hc3.markdown(f"**Agent:** {log.get('agent_name') or 'N/A'}")
+                        hc4.markdown(f"**Action:** `{log.get('action') or 'human_handoff'}`")
+                        st.write(log.get("decision_reason") or "Escalated for human review.")
+                        if vid_str:
+                            st.caption(f"Visit Reference: {vid_str}")
 
 
 if __name__ == "__main__":

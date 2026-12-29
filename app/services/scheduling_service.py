@@ -49,6 +49,40 @@ class DecisionOutcome:
     backfilled_visit_id: str | None = None
 
 
+@dataclass(frozen=True)
+class AvailabilityCell:
+    """Read-only status of a single (technician, date, time_slot) cell."""
+
+    time_slot: str
+    state: str  # "available" | "booked" | "unavailable"
+    display_text: str
+    appliance_type: str | None = None
+    customer_name: str | None = None
+
+
+@dataclass(frozen=True)
+class TechnicianAvailabilityRow:
+    """Read-only availability row for one technician on a given date."""
+
+    technician_id: str
+    technician_name: str
+    specialization: tuple[str, ...]
+    operational_status: str
+    cells: dict[str, AvailabilityCell]
+
+
+@dataclass(frozen=True)
+class AvailabilityMatrix:
+    """Full-width read-only availability matrix across ALL persisted allocations."""
+
+    target_date: date
+    rows: tuple[TechnicianAvailabilityRow, ...]
+    available_count: int
+    booked_count: int
+    unavailable_count: int
+    total_slots: int
+
+
 class SchedulingService:
     """Deterministic scheduling & waiting-list backfill engine backed by PostgreSQL."""
 
@@ -113,6 +147,88 @@ class SchedulingService:
             ):
                 alternatives.append(slot_str)
         return alternatives
+
+    def get_availability_matrix(self, target_date: date) -> AvailabilityMatrix:
+        """Build read-only technician slot matrix from ALL persisted FinalSchedule rows.
+
+        Computes capacity across all records (including demo records) regardless of UI
+        visibility filters, and never marks a reserved or offline slot as available.
+        """
+        technicians = list(
+            self.session.scalars(select(Technician).order_by(Technician.name.asc()))
+        )
+        allocations = list(
+            self.session.scalars(
+                select(FinalSchedule)
+                .options(joinedload(FinalSchedule.visit).joinedload(Visit.customer))
+                .where(FinalSchedule.scheduled_date == target_date)
+            )
+        )
+        alloc_map: dict[tuple[uuid.UUID, str], FinalSchedule] = {
+            (a.technician_id, a.time_slot): a for a in allocations
+        }
+
+        rows: list[TechnicianAvailabilityRow] = []
+        avail_count = 0
+        booked_count = 0
+        unavail_count = 0
+
+        for tech in technicians:
+            cells: dict[str, AvailabilityCell] = {}
+            is_tech_available = (
+                tech.availability_status == TechnicianAvailability.AVAILABLE.value
+            )
+            for slot_str in VALID_TIME_SLOTS:
+                alloc = alloc_map.get((tech.technician_id, slot_str))
+                if alloc is not None:
+                    booked_count += 1
+                    appliance = alloc.visit.appliance_type if alloc.visit else "Service"
+                    cust_name = (
+                        alloc.visit.customer.name
+                        if alloc.visit and alloc.visit.customer
+                        else "Assigned"
+                    )
+                    cells[slot_str] = AvailabilityCell(
+                        time_slot=slot_str,
+                        state="booked",
+                        display_text=f"Booked — {appliance} ({cust_name})",
+                        appliance_type=appliance,
+                        customer_name=cust_name,
+                    )
+                elif not is_tech_available:
+                    unavail_count += 1
+                    status_label = tech.availability_status.replace("_", " ").title()
+                    cells[slot_str] = AvailabilityCell(
+                        time_slot=slot_str,
+                        state="unavailable",
+                        display_text=f"Unavailable ({status_label})",
+                    )
+                else:
+                    avail_count += 1
+                    cells[slot_str] = AvailabilityCell(
+                        time_slot=slot_str,
+                        state="available",
+                        display_text="Available",
+                    )
+
+            rows.append(
+                TechnicianAvailabilityRow(
+                    technician_id=str(tech.technician_id),
+                    technician_name=tech.name,
+                    specialization=tuple(tech.specialization),
+                    operational_status=tech.availability_status,
+                    cells=cells,
+                )
+            )
+
+        return AvailabilityMatrix(
+            target_date=target_date,
+            rows=tuple(rows),
+            available_count=avail_count,
+            booked_count=booked_count,
+            unavailable_count=unavail_count,
+            total_slots=len(technicians) * len(VALID_TIME_SLOTS),
+        )
 
     def confirm_visit(
         self,
