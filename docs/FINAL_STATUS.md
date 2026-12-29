@@ -13,7 +13,7 @@
 | **Phase 2: Calling & Detail Agents (LangGraph)** | **PASS** | `app/agents/calling_agent.py`, `app/agents/detail_agent.py`, `app/agents/llm_adapter.py`, `app/workflows/phase2_graph.py`. EN, Romanized Hindi, Devanagari Hindi, bounded retries, prompt-injection & secret redaction (`app/services/logging_utils.py`), answerable FAQ context resume. `tests/unit/test_phase2_workflow.py` (14/14) **PASSED**. Live `GeminiDetailExtractor` (`gemini-3.5-flash-lite`) **PASSED** (`GEMINI_LIVE_OK: 09:00-11:00 True True`). |
 | **Phase 3: Decision Agent & Scheduling** | **PASS** | `app/services/scheduling_service.py` (row locks `FOR UPDATE`, savepoints `begin_nested()`, idempotent same-slot reschedule, opted-out waiting-list filtering, genuinely freed technician slot backfill), `app/agents/decision_agent.py`, `app/workflows/appointment_graph.py` (`run_id` tracking, real Decision Agent audit persistence, post-commit MongoDB retry/reconciliation). `tests/integration/test_phase3_scheduling.py` (5/5) **PASSED**. |
 | **Phase 4: Grounded FAISS RAG & FAQ** | **PASS** | `app/rag/faq_rag.py`, `data/knowledge_base/appliance_faq.json` (`FAQ-001`–`FAQ-008`). Real `faiss.IndexFlatIP`, `min_score=0.25`, explicit `[source_id]` citations, uncertainty escalation on unknown repair cost (`FAQ-003`), prompt-injection defense. `tests/unit/test_phase4_rag.py` (5/5) **PASSED**. |
-| **Phase 5: Streamlit Simulator & LangSmith** | **PASS** (UI) / **BLOCKED** (LangSmith Traces — REQUIRED) | `app/ui/streamlit_app.py` verified live (`STREAMLIT_HEALTH: 200 ok` on `/_stcore/health`). `app/services/tracing.py` wired cleanly; `LANGSMITH_API_KEY` is unset in `.env`, so **REQUIRED** remote LangSmith trace links for assignment submission are **BLOCKED** until key is provided (no fabricated trace links). |
+| **Phase 5: Streamlit Simulator & LangSmith** | **PASS** (UI) / **BLOCKED** (LangSmith Traces — REQUIRED) | `app/ui/streamlit_app.py` verified live (`STREAMLIT_HEALTH: 200 ok` on `/_stcore/health`) with **Interactive Chat (Default)** (`st.chat_message` / `st.chat_input`, per-visit `conversation_id`, clean pause/resume, explicit `Simulate No Answer`, non-fabricating fallback) + **Batch / Scenario Test** mode. `tests/unit/test_interactive_chat.py` (4/4 **PASSED**). `LANGSMITH_API_KEY` is present in `.env`, but `https://api.smith.langchain.com/runs/multipart` returned `403 Client Error: Forbidden`, so **REQUIRED** remote trace links remain **BLOCKED** until an authorized LangSmith key is provided. |
 | **Phase 6: 8 Scenarios, JSONL & Docs** | **PASS** (Tests/Docs) / **PENDING** (Video & GitHub Repo Link) | `tests/integration/test_8_assignment_scenarios.py` (8/8 **PASSED** against real PG 17 + MongoDB 8.2), `data/training/extraction_examples.jsonl` (10 valid JSONL lines, unignored in `.gitignore`), `docs/integration_design.md`, `docs/demo_and_review_guide.md`, `README.md`. 3-minute demo video and GitHub repository URL remain **PENDING**. |
 
 ---
@@ -42,8 +42,8 @@
 
 ## 4. Full Test Suite Summary (`pytest -v`)
 
-- **Total:** **44 passed, 0 failed, 0 skipped**
-  - Unit tests (`tests/unit/`): **25 passed**
+- **Total:** **48 passed, 0 failed, 0 skipped**
+  - Unit tests (`tests/unit/`): **29 passed** (including 4 interactive chat pause/resume & non-fabricating fallback tests)
   - Integration tests (`tests/integration/` against real PostgreSQL 17 `shramii_db_test` & MongoDB 8.2 `shramii_voice_ai_test`): **19 passed**
   - Live Gemini (`gemini-3.5-flash-lite`) structured Hindi extraction: **PASSED**
   - Live Streamlit `/_stcore/health`: **200 OK**
@@ -52,6 +52,6 @@
 
 ## 5. Exact Remaining Manual / Blocked Items for Submission
 
-1. **LangSmith Remote Trace Links (REQUIRED — Currently BLOCKED):** Add `LANGSMITH_API_KEY` to `.env` from <https://smith.langchain.com/> and run one successful + one escalated simulation in Streamlit to generate and capture required trace links.
+1. **LangSmith Remote Trace Links (REQUIRED — Currently BLOCKED):** Replace the current `LANGSMITH_API_KEY` in `.env` with an authorized key from <https://smith.langchain.com/> (current key returned `403 Forbidden` from `/runs/multipart`) and run one successful + one escalated simulation in Streamlit to capture required trace links.
 2. **3-Minute Demo Video Recording (PENDING):** Launch `.\.venv\Scripts\python.exe -m streamlit run app\ui\streamlit_app.py` and record following `docs/demo_and_review_guide.md`.
 3. **GitHub Repository Link (PENDING):** Push the local repository only when ready to publish and include the repository URL in your submission.

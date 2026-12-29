@@ -59,6 +59,10 @@ class ConversationState(TypedDict, total=False):
     customer_inputs: list[str]
     turn_index: int
     processed_turn_ids: list[str]
+    interactive_mode: bool
+    current_stage: str
+    awaiting_input: bool
+    simulate_no_answer: bool
 
     call_attempts: int
     max_call_attempts: int
@@ -165,12 +169,17 @@ def build_phase2_graph(
 
     def preflight_guard(state: ConversationState) -> ConversationState:
         run_id = state.get("run_id") or f"run-{uuid.uuid4().hex[:12]}"
+        interactive = bool(state.get("interactive_mode", False))
+        stage = state.get("current_stage", "init")
+
         try:
             customer = pg_repo.get_customer(uuid.UUID(state["customer_id"]))
             visit = pg_repo.get_visit(uuid.UUID(state["visit_id"]))
         except Exception as exc:
             return {
                 "run_id": run_id,
+                "awaiting_input": False,
+                "current_stage": "terminal",
                 "terminal_status": "persistence_error",
                 "error_message": redact_secrets(f"Database read failed: {exc}"),
                 "decision_reason": "Preflight DB read failed; aborted without pretending success.",
@@ -180,6 +189,8 @@ def build_phase2_graph(
         if customer is None or visit is None:
             return {
                 "run_id": run_id,
+                "awaiting_input": False,
+                "current_stage": "terminal",
                 "terminal_status": "persistence_error",
                 "error_message": "Customer or Visit record not found in PostgreSQL.",
                 "decision_reason": "Missing customer/visit record in PostgreSQL.",
@@ -189,6 +200,8 @@ def build_phase2_graph(
         if getattr(customer, "do_not_call", False):
             return {
                 "run_id": run_id,
+                "awaiting_input": False,
+                "current_stage": "terminal",
                 "terminal_status": "blocked_do_not_call",
                 "decision_reason": "Customer has do_not_call=True; outgoing call blocked.",
                 "_route": "finalize_terminal",
@@ -198,9 +211,18 @@ def build_phase2_graph(
         if visit_status in {VisitStatus.CANCELLED.value, VisitStatus.COMPLETED.value}:
             return {
                 "run_id": run_id,
+                "awaiting_input": False,
+                "current_stage": "terminal",
                 "terminal_status": "already_terminal",
                 "decision_reason": f"Visit already in terminal status '{visit_status}'; skipped.",
                 "_route": "finalize_terminal",
+            }
+
+        # Resume existing interactive session without duplicating the initial greeting
+        if interactive and stage in {"calling", "detail"}:
+            return {
+                "run_id": run_id,
+                "_route": stage,
             }
 
         prompt = build_outgoing_prompt(
@@ -211,30 +233,54 @@ def build_phase2_graph(
             language=state.get("language", "en"),
         )
         messages = _append_message(state.get("messages", []), "agent", prompt)
+        if interactive and not state.get("customer_inputs") and not state.get("simulate_no_answer"):
+            return {
+                "run_id": run_id,
+                "agent_prompt": prompt,
+                "messages": messages,
+                "current_stage": "calling",
+                "awaiting_input": True,
+                "_route": "pause",
+            }
+
         return {
             "run_id": run_id,
             "agent_prompt": prompt,
             "messages": messages,
+            "current_stage": "calling",
             "_route": "calling",
         }
 
     def calling_node(state: ConversationState) -> ConversationState:
+        interactive = bool(state.get("interactive_mode", False))
+        sim_no_answer = bool(state.get("simulate_no_answer", False))
         inputs = state.get("customer_inputs", [])
         idx = state.get("turn_index", 0)
         processed = list(state.get("processed_turn_ids", []))
         turn_id = f"{state['conversation_id']}:turn:{idx}"
 
+        if interactive and idx >= len(inputs) and not sim_no_answer:
+            return {
+                "current_stage": "calling",
+                "awaiting_input": True,
+                "simulate_no_answer": False,
+                "_route": "pause",
+            }
+
         if turn_id in processed:
             return {
                 "decision_reason": f"Duplicate turn '{turn_id}' ignored; no duplicate write.",
-                "_route": "finalize_terminal",
+                "awaiting_input": interactive and not bool(state.get("terminal_status")),
+                "_route": "pause" if interactive else "finalize_terminal",
             }
 
-        raw_input = inputs[idx] if idx < len(inputs) else ""
+        raw_input = "" if sim_no_answer else (inputs[idx] if idx < len(inputs) else "")
         processed.append(turn_id)
         messages = state.get("messages", [])
         if raw_input:
             messages = _append_message(messages, "customer", raw_input)
+        elif sim_no_answer:
+            messages = _append_message(messages, "customer", "[No Answer]")
 
         classification = classify_calling_turn(raw_input)
         attempts = state.get("call_attempts", 0) + 1
@@ -278,12 +324,13 @@ def build_phase2_graph(
             "calling_intent": classification.intent,
             "messages": messages,
             "decision_reason": classification.reason,
+            "simulate_no_answer": False,
         }
 
         if classification.intent == "urgent_escalation":
-            return {**base_update, "_route": "human_handoff"}
+            return {**base_update, "current_stage": "terminal", "awaiting_input": False, "_route": "human_handoff"}
         if classification.intent == "opt_out":
-            return {**base_update, "_route": "opt_out"}
+            return {**base_update, "current_stage": "terminal", "awaiting_input": False, "_route": "opt_out"}
         if classification.intent == "faq_request":
             return {**base_update, "_faq_return_node": "calling", "_route": "faq_handoff"}
         if classification.intent == "cancel":
@@ -291,6 +338,8 @@ def build_phase2_graph(
                 **base_update,
                 "pending_decision_intent": "cancel",
                 "terminal_status": "cancel_intent_ready",
+                "current_stage": "terminal",
+                "awaiting_input": False,
                 "_route": "prepare_decision",
             }
         if classification.intent in {"confirm", "reschedule"}:
@@ -299,11 +348,23 @@ def build_phase2_graph(
                 missing_fields=missing,
                 language=state.get("language", "en"),
             )
+            detail_msgs = _append_message(messages, "agent", follow_up)
+            if interactive and idx + 1 >= len(inputs):
+                return {
+                    **base_update,
+                    "pending_decision_intent": classification.intent,
+                    "agent_prompt": follow_up,
+                    "messages": detail_msgs,
+                    "current_stage": "detail",
+                    "awaiting_input": True,
+                    "_route": "pause",
+                }
             return {
                 **base_update,
                 "pending_decision_intent": classification.intent,
                 "agent_prompt": follow_up,
-                "messages": _append_message(messages, "agent", follow_up),
+                "messages": detail_msgs,
+                "current_stage": "detail",
                 "_route": "detail",
             }
 
@@ -324,13 +385,59 @@ def build_phase2_graph(
                 return {
                     **base_update,
                     "terminal_status": "no_answer",
+                    "current_stage": "terminal",
+                    "awaiting_input": False,
                     "decision_reason": "Max no-answer attempts reached; visit preserved (not cancelled).",
                     "_route": "finalize_terminal",
                 }
             return {
                 **base_update,
+                "current_stage": "terminal",
+                "awaiting_input": False,
                 "decision_reason": "Max invalid-key attempts reached; escalating to human.",
                 "_route": "human_handoff",
+            }
+
+        # Interactive mode: pause cleanly for next user reply (or retry)
+        if interactive and idx + 1 >= len(inputs):
+            if classification.intent == "no_answer":
+                try:
+                    pg_repo.update_visit_status(
+                        uuid.UUID(state["visit_id"]), VisitStatus.NO_ANSWER
+                    )
+                except Exception as exc:
+                    return {
+                        **base_update,
+                        "terminal_status": "persistence_error",
+                        "error_message": redact_secrets(f"Visit update failed: {exc}"),
+                        "_route": "persistence_error",
+                    }
+                no_ans_msg = (
+                    f"No answer recorded (attempt {attempts}/{max_attempts}); visit preserved. "
+                    "You can retry or reply 1 (Confirm), 2 (Cancel), or 3 (Reschedule)."
+                )
+                return {
+                    **base_update,
+                    "agent_prompt": no_ans_msg,
+                    "messages": _append_message(messages, "agent", no_ans_msg),
+                    "decision_reason": f"No answer recorded (attempt {attempts}/{max_attempts}); visit preserved.",
+                    "current_stage": "calling",
+                    "awaiting_input": True,
+                    "_route": "pause",
+                }
+
+            retry_prompt = (
+                "Kripya 1 (Confirm), 2 (Cancel), ya 3 (Reschedule) chunein."
+                if state.get("language") == "hi"
+                else "Invalid input. Please reply 1 (Confirm), 2 (Cancel), or 3 (Reschedule)."
+            )
+            return {
+                **base_update,
+                "agent_prompt": retry_prompt,
+                "messages": _append_message(messages, "agent", retry_prompt),
+                "current_stage": "calling",
+                "awaiting_input": True,
+                "_route": "pause",
             }
 
         # If more simulated inputs exist, retry calling; otherwise terminate as no_answer
@@ -373,12 +480,19 @@ def build_phase2_graph(
         }
 
     def detail_node(state: ConversationState) -> ConversationState:
+        interactive = bool(state.get("interactive_mode", False))
         inputs = state.get("customer_inputs", [])
         idx = state.get("turn_index", 0)
         processed = list(state.get("processed_turn_ids", []))
         turn_id = f"{state['conversation_id']}:turn:{idx}"
 
         if idx >= len(inputs):
+            if interactive:
+                return {
+                    "current_stage": "detail",
+                    "awaiting_input": True,
+                    "_route": "pause",
+                }
             return {
                 "decision_reason": "No further customer detail input; escalating to human.",
                 "_route": "human_handoff",
@@ -386,7 +500,8 @@ def build_phase2_graph(
         if turn_id in processed:
             return {
                 "decision_reason": f"Duplicate turn '{turn_id}' ignored in Detail Agent.",
-                "_route": "finalize_terminal",
+                "awaiting_input": interactive and not bool(state.get("terminal_status")),
+                "_route": "pause" if interactive else "finalize_terminal",
             }
 
         raw_input = inputs[idx]
@@ -430,7 +545,9 @@ def build_phase2_graph(
                 "agent_prompt": prompt,
                 "error_message": redact_secrets(reason),
                 "decision_reason": "Retrying after malformed model output.",
-                "_route": "detail",
+                "current_stage": "detail",
+                "awaiting_input": interactive and idx + 1 >= len(inputs),
+                "_route": "pause" if (interactive and idx + 1 >= len(inputs)) else "detail",
             }
 
         # Policy priority 1: Urgent / safety hazard -> immediate human handoff, no troubleshooting
@@ -512,7 +629,9 @@ def build_phase2_graph(
                 "messages": _append_message(messages, "agent", prompt),
                 "agent_prompt": prompt,
                 "decision_reason": "Clarification requested for contradiction or vague time.",
-                "_route": "detail",
+                "current_stage": "detail",
+                "awaiting_input": interactive and idx + 1 >= len(inputs),
+                "_route": "pause" if (interactive and idx + 1 >= len(inputs)) else "detail",
             }
 
         missing = compute_missing_fields(details)
@@ -540,7 +659,9 @@ def build_phase2_graph(
                 "messages": _append_message(messages, "agent", prompt),
                 "agent_prompt": prompt,
                 "decision_reason": f"Requesting missing fields: {missing}",
-                "_route": "detail",
+                "current_stage": "detail",
+                "awaiting_input": interactive and idx + 1 >= len(inputs),
+                "_route": "pause" if (interactive and idx + 1 >= len(inputs)) else "detail",
             }
 
         # All required fields explicitly collected -> persist to MongoDB and hand off to Phase 3 stub
@@ -642,15 +763,26 @@ def build_phase2_graph(
         idx = state.get("turn_index", 0)
         return_node = state.get("_faq_return_node", "calling")
 
-        # Resume conversation context when FAQ is answerable and customer has more turns
-        if answered and idx < len(inputs):
-            return {
-                **state,
-                "messages": messages,
-                "agent_prompt": reply,
-                "decision_reason": "Answered in-scope FAQ with citation; resumed workflow.",
-                "_route": return_node,
-            }
+        # Resume conversation context when FAQ is answerable
+        if answered:
+            if idx < len(inputs):
+                return {
+                    **state,
+                    "messages": messages,
+                    "agent_prompt": reply,
+                    "decision_reason": "Answered in-scope FAQ with citation; resumed workflow.",
+                    "_route": return_node,
+                }
+            if state.get("interactive_mode"):
+                return {
+                    **state,
+                    "messages": messages,
+                    "agent_prompt": reply,
+                    "current_stage": return_node,
+                    "awaiting_input": True,
+                    "decision_reason": "Answered in-scope FAQ with citation; awaiting customer follow-up.",
+                    "_route": "pause",
+                }
 
         updated: ConversationState = {
             **state,
@@ -752,10 +884,33 @@ def build_phase2_graph(
             handoff.get("human_handoff_required", state.get("human_handoff_required", False))
         )
 
+        # Interactive reschedule full-slot: offer alternatives and pause for consent
+        if (
+            state.get("interactive_mode")
+            and handoff.get("action") == "offer_alternatives"
+            and not handoff.get("human_handoff_required")
+        ):
+            alts = ", ".join(handoff.get("available_alternatives") or [])
+            alt_msg = f"That slot is full. Available slots: {alts}. Please reply with one of these exact slots."
+            return {
+                **state,
+                "run_id": run_id,
+                "messages": _append_message(state.get("messages", []), "agent", alt_msg),
+                "agent_prompt": alt_msg,
+                "decision_reason": str(handoff.get("reason") or ""),
+                "decision_handoff_payload": handoff,
+                "current_stage": "detail",
+                "awaiting_input": True,
+                "terminal_status": None,
+                "_route": "pause",
+            }
+
         updated: ConversationState = {
             **state,
             "run_id": run_id,
             "terminal_status": final_terminal,
+            "current_stage": "terminal",
+            "awaiting_input": False,
             "decision_reason": final_reason,
             "human_handoff_required": final_handoff_flag,
             "decision_handoff_payload": handoff,
@@ -817,7 +972,15 @@ def build_phase2_graph(
     def persistence_error_node(state: ConversationState) -> ConversationState:
         return {
             **state,
+            "awaiting_input": False,
+            "current_stage": "terminal",
             "terminal_status": "persistence_error",
+        }
+
+    def pause_node(state: ConversationState) -> ConversationState:
+        return {
+            **state,
+            "awaiting_input": True,
         }
 
     graph = StateGraph(ConversationState)
@@ -830,6 +993,7 @@ def build_phase2_graph(
     graph.add_node("prepare_decision_intent", prepare_decision_intent)
     graph.add_node("finalize_terminal", finalize_terminal)
     graph.add_node("persistence_error_node", persistence_error_node)
+    graph.add_node("pause_node", pause_node)
 
     graph.add_edge(START, "preflight_guard")
     graph.add_conditional_edges(
@@ -837,6 +1001,8 @@ def build_phase2_graph(
         lambda s: s["_route"],
         {
             "calling": "calling_node",
+            "detail": "detail_node",
+            "pause": "pause_node",
             "finalize_terminal": "finalize_terminal",
             "persistence_error": "persistence_error_node",
         },
@@ -847,6 +1013,7 @@ def build_phase2_graph(
         {
             "calling": "calling_node",
             "detail": "detail_node",
+            "pause": "pause_node",
             "opt_out": "opt_out_node",
             "faq_handoff": "faq_handoff_node",
             "human_handoff": "human_handoff_node",
@@ -860,6 +1027,7 @@ def build_phase2_graph(
         lambda s: s["_route"],
         {
             "detail": "detail_node",
+            "pause": "pause_node",
             "opt_out": "opt_out_node",
             "faq_handoff": "faq_handoff_node",
             "human_handoff": "human_handoff_node",
@@ -875,12 +1043,18 @@ def build_phase2_graph(
         {
             "calling": "calling_node",
             "detail": "detail_node",
+            "pause": "pause_node",
             "end": END,
         },
     )
     graph.add_edge("human_handoff_node", END)
-    graph.add_edge("prepare_decision_intent", END)
+    graph.add_conditional_edges(
+        "prepare_decision_intent",
+        lambda s: "pause" if s.get("_route") == "pause" else "end",
+        {"pause": "pause_node", "end": END},
+    )
     graph.add_edge("finalize_terminal", END)
     graph.add_edge("persistence_error_node", END)
+    graph.add_edge("pause_node", END)
 
     return graph.compile()

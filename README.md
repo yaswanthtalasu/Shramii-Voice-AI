@@ -168,6 +168,10 @@ pytest -v
 .\.venv\Scripts\python.exe -m streamlit run app\ui\streamlit_app.py
 ```
 
+Includes:
+- **Interactive Chat (Default):** Multi-turn `st.chat_message` / `st.chat_input` session per visit, pausing cleanly between turns without treating idle reruns as no-answer, plus an explicit **Simulate No Answer** button and **Start New Chat for This Visit**.
+- **Batch / Scenario Test:** Multi-line batch runner for repeatable scenario verification.
+
 ---
 
 ## LangSmith Tracing (REQUIRED for Submission)
