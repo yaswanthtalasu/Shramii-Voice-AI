@@ -167,6 +167,19 @@ def build_phase2_graph(
     active_faq_port = faq_port or Phase4FAQPlaceholder()
     active_decision_port = decision_port or Phase3DecisionStub()
 
+    def _get_available_slots_for_state(state: ConversationState) -> list[str] | None:
+        sched = getattr(active_decision_port, "scheduling", None)
+        if sched is None:
+            return None
+        try:
+            target_d = datetime.fromisoformat(state["scheduled_date"]).date()
+            return sched.list_alternative_slots(
+                appliance_type=state["appliance_type"],
+                target_date=target_d,
+            )
+        except Exception:
+            return None
+
     def preflight_guard(state: ConversationState) -> ConversationState:
         run_id = state.get("run_id") or f"run-{uuid.uuid4().hex[:12]}"
         interactive = bool(state.get("interactive_mode", False))
@@ -344,9 +357,17 @@ def build_phase2_graph(
             }
         if classification.intent in {"confirm", "reschedule"}:
             missing = compute_missing_fields(state.get("collected_details", {}))
+            avail = _get_available_slots_for_state(state)
+            if classification.intent == "confirm" and state.get("original_time_slot"):
+                # Keep original slot eligible when confirming existing appointment
+                orig = state["original_time_slot"]
+                if avail is not None and orig not in avail:
+                    avail = [orig, *avail]
             follow_up = build_detail_prompt(
                 missing_fields=missing,
                 language=state.get("language", "en"),
+                available_slots=avail,
+                scheduled_date=state.get("scheduled_date"),
             )
             detail_msgs = _append_message(messages, "agent", follow_up)
             if interactive and idx + 1 >= len(inputs):
@@ -884,25 +905,37 @@ def build_phase2_graph(
             handoff.get("human_handoff_required", state.get("human_handoff_required", False))
         )
 
-        # Interactive reschedule full-slot: offer alternatives and pause for consent
+        # Interactive reschedule full-slot: offer available slots or hand off if none
         if (
             state.get("interactive_mode")
             and handoff.get("action") == "offer_alternatives"
-            and not handoff.get("human_handoff_required")
         ):
-            alts = ", ".join(handoff.get("available_alternatives") or [])
-            alt_msg = f"That slot is full. Available slots: {alts}. Please reply with one of these exact slots."
-            return {
+            alts = list(handoff.get("available_alternatives") or [])
+            if alts and not handoff.get("human_handoff_required"):
+                alt_msg = (
+                    f"That slot is already full. Available slots are: {', '.join(alts)}. "
+                    "Please select one of these slots."
+                )
+                return {
+                    **state,
+                    "run_id": run_id,
+                    "messages": _append_message(state.get("messages", []), "agent", alt_msg),
+                    "agent_prompt": alt_msg,
+                    "decision_reason": str(handoff.get("reason") or ""),
+                    "decision_handoff_payload": handoff,
+                    "current_stage": "detail",
+                    "awaiting_input": True,
+                    "terminal_status": None,
+                    "_route": "pause",
+                }
+            handoff_msg = (
+                "No slots are available for your request, so this has been handed off to a human agent."
+            )
+            state = {
                 **state,
-                "run_id": run_id,
-                "messages": _append_message(state.get("messages", []), "agent", alt_msg),
-                "agent_prompt": alt_msg,
-                "decision_reason": str(handoff.get("reason") or ""),
-                "decision_handoff_payload": handoff,
-                "current_stage": "detail",
-                "awaiting_input": True,
-                "terminal_status": None,
-                "_route": "pause",
+                "messages": _append_message(state.get("messages", []), "agent", handoff_msg),
+                "agent_prompt": handoff_msg,
+                "human_handoff_required": True,
             }
 
         updated: ConversationState = {

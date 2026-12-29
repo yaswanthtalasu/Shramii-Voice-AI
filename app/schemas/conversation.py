@@ -54,6 +54,10 @@ class DetailExtractionResult(BaseModel):
         default=None,
         description="Explicitly stated address landmark; null if not provided.",
     )
+    preferred_date: str | None = Field(
+        default=None,
+        description="Explicitly stated visit date (YYYY-MM-DD), or null if not provided.",
+    )
     preferred_time_slot: TimeSlot | None = Field(
         default=None,
         description="Exact slot from 09:00-11:00, 11:00-13:00, 14:00-16:00, 16:00-18:00; null if vague or missing.",

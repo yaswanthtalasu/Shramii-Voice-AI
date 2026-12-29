@@ -518,6 +518,31 @@ def main() -> None:
             c_label = st.selectbox("Existing Customer", list(cust_map.keys()))
             selected_existing_cust = cust_map[c_label]
 
+        col_d, col_a = st.columns(2)
+        b_date = col_d.date_input("1. Date to Visit", value=data["tomorrow"], key="book_date_first")
+        b_appliance = col_a.selectbox(
+            "2. Appliance Type", [a.value for a in ApplianceType], key="book_appliance_first"
+        )
+
+        # Query only genuinely available slots for (b_date, b_appliance)
+        _eng_slots = create_postgres_engine(settings.database_url)
+        try:
+            with get_db_session(create_session_factory(_eng_slots)) as _s_slots:
+                available_slots = SchedulingService(_s_slots).list_alternative_slots(
+                    appliance_type=b_appliance,
+                    target_date=b_date,
+                )
+        finally:
+            _eng_slots.dispose()
+
+        if available_slots:
+            st.caption(f"Available slots for {b_appliance} on {b_date}: {', '.join(available_slots)}")
+        else:
+            st.warning(
+                f"All slots are currently full for {b_appliance} on {b_date}. "
+                "Please select another date or submit below to add to the Waiting List / Human Handoff."
+            )
+
         with st.form("manual_booking_form", clear_on_submit=False):
             if selected_existing_cust is None:
                 c_name = st.text_input("Customer Name")
@@ -534,13 +559,19 @@ def main() -> None:
                 c_lang = selected_existing_cust.preferred_language
                 c_addr = selected_existing_cust.address
 
-            col_a, col_d, col_s = st.columns(3)
-            b_appliance = col_a.selectbox("Appliance Type", [a.value for a in ApplianceType])
-            b_date = col_d.date_input("Scheduled Date", value=data["tomorrow"])
-            b_slot = col_s.selectbox("Time Slot", [s.value for s in TimeSlot])
-            submitted = st.form_submit_button("Create Persistent Booking", type="primary")
+            if available_slots:
+                b_slot = st.selectbox("3. Available Time Slot", available_slots)
+                submitted = st.form_submit_button("Create Persistent Booking", type="primary")
+                waitlist_submit = False
+            else:
+                b_slot = st.selectbox(
+                    "3. Preferred Slot (Full — Waiting List Only)",
+                    [s.value for s in TimeSlot],
+                )
+                submitted = False
+                waitlist_submit = st.form_submit_button("All Slots Full — Add to Waiting List")
 
-        if submitted:
+        if submitted or waitlist_submit:
             engine = create_postgres_engine(settings.database_url)
             factory = create_session_factory(engine)
             try:
@@ -556,24 +587,49 @@ def main() -> None:
                     else:
                         cust_obj, created_cust = selected_existing_cust, False
 
-                    outcome = bsvc.create_booking(
-                        customer_id=cust_obj.customer_id,
-                        appliance_type=b_appliance,
-                        scheduled_date=b_date,
-                        time_slot=TimeSlot(b_slot),
-                    )
-                    st.session_state["last_booking_feedback"] = {
-                        "created_cust": created_cust,
-                        "customer_id": str(cust_obj.customer_id),
-                        "appliance": b_appliance,
-                        "date": b_date.isoformat(),
-                        "slot": b_slot,
-                        "created": outcome.created,
-                        "duplicate": outcome.duplicate_detected,
-                        "slot_full": outcome.slot_full,
-                        "alternatives": list(outcome.available_alternatives),
-                        "message": outcome.message,
-                    }
+                    if waitlist_submit:
+                        entry, added = bsvc.add_to_waiting_list(
+                            customer_id=cust_obj.customer_id,
+                            appliance_type=b_appliance,
+                            preferred_date=b_date,
+                            preferred_time_slot=TimeSlot(b_slot),
+                            priority=WaitingListPriority.MEDIUM,
+                        )
+                        st.session_state["last_booking_feedback"] = {
+                            "created_cust": created_cust,
+                            "customer_id": str(cust_obj.customer_id),
+                            "appliance": b_appliance,
+                            "date": b_date.isoformat(),
+                            "slot": b_slot,
+                            "created": added,
+                            "duplicate": not added,
+                            "slot_full": False,
+                            "alternatives": [],
+                            "message": (
+                                f"Added {cust_obj.name} to waiting list for {b_date} ({b_slot})."
+                                if added
+                                else "Customer is already on the waiting list for this slot."
+                            ),
+                        }
+                    else:
+                        outcome = bsvc.create_booking(
+                            customer_id=cust_obj.customer_id,
+                            appliance_type=b_appliance,
+                            scheduled_date=b_date,
+                            time_slot=TimeSlot(b_slot),
+                        )
+                        st.session_state["last_booking_feedback"] = {
+                            "created_cust": created_cust,
+                            "customer_id": str(cust_obj.customer_id),
+                            "appliance": b_appliance,
+                            "date": b_date.isoformat(),
+                            "slot": b_slot,
+                            "created": outcome.created,
+                            "duplicate": outcome.duplicate_detected,
+                            "slot_full": outcome.slot_full,
+                            "alternatives": list(outcome.available_alternatives),
+                            "message": outcome.message,
+                        }
                 st.rerun()
             except ValueError as exc:
                 st.error(f"Validation error: {exc}")
